@@ -5,7 +5,7 @@ function load(file) {
   if (modules.has(file)) return modules.get(file);
   const exports = {};
   modules.set(file, exports);
-  vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => load(path.resolve(path.dirname(file), name + '.ts')) });
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => load(path.resolve(path.dirname(file), name.replace(/\.js$/, '') + '.ts')) });
   return exports;
 }
 const { updateCamera } = load('src/lib/camera.ts');

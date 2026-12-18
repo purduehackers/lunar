@@ -17,7 +17,7 @@ function runtime(extras = {}, overrides = {}) {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText, {
       exports,
-      require: name => overrides[name] ?? load(path.resolve(path.dirname(file), name + '.ts')),
+      require: name => overrides[name] ?? load(path.resolve(path.dirname(file), name.replace(/\.js$/, '') + '.ts')),
       Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
       ...extras,
     }, { filename: file });

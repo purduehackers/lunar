@@ -1,4 +1,4 @@
-import type { SessionStats } from "./session-stats";
+import type { SessionStats } from "./session-stats.js";
 
 export const HACK_NIGHT_TIME_ZONE = "America/Indiana/Indianapolis";
 const HOUR_MS = 60 * 60 * 1000;

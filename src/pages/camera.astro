@@ -61,7 +61,7 @@
     </main>
     <script>
       import { startCameraControls } from '../lib/camera-controls';
-      startCameraControls(import.meta.env.PUBLIC_RELAY_HOST || (import.meta.env.DEV ? "localhost:4322" : "lunar-relay.phack.sh"));
+      startCameraControls(import.meta.env.DEV ? "ws://127.0.0.1:4322/api/ws" : "wss://" + window.location.host + "/api/ws");
     </script>
   </body>
 </html>

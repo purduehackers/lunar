@@ -10,17 +10,21 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.cjs",
     "test:network": "node tests/live-network.cjs",
-    "relay": "bun src/server/relay.ts"
+    "ws": "tsx tests/dev-server.ts"
   },
   "dependencies": {
     "astro": "6.0.0-beta.17",
-    "partysocket": "^1.1.16"
+    "ioredis": "^6.2.0",
+    "partysocket": "^1.1.16",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
     "oxfmt": "^0.36.0",
     "oxlint": "^1.51.0",
     "oxlint-tsgolint": "^0.16.0",
-    "@types/bun": "latest",
+    "tsx": "^4.23.16",
     "typescript": "~5.9.3"
   }
 }

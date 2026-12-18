@@ -1,4 +1,4 @@
-import { defaultDisplayOptions, type DisplayOptions } from "./display-options";
+import { defaultDisplayOptions, type DisplayOptions } from "./display-options.js";
 export interface PilotStats {
   id: string;
   name: string;

@@ -1,4 +1,4 @@
-import { MAP_WIDTH } from './simulation';
+import { MAP_WIDTH } from './simulation.js';
 export interface CameraView { x: number; y: number; zoom: number }
 export interface CameraState { custom: CameraView | null; followPilotId: string | null }
 export interface CameraShip { pilotId: string; name: string; color: number[] }

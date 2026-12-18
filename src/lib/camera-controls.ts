@@ -1,11 +1,11 @@
-import PartySocket from 'partysocket';
+import ReconnectingWebSocket from 'partysocket/ws';
 import type { CameraState, CameraCommand, CameraShip } from './camera';
 export function startCameraControls(host: string): void {
   const status = document.getElementById('connection')!;
   const mode = document.getElementById('camera-mode')!;
   const shipsElement = document.getElementById('ships')!;
   const stop = document.getElementById('stop-follow') as HTMLButtonElement;
-  const socket = new PartySocket({ host, party: 'game-server', room: 'main', query: { mode: 'camera' } });
+  const socket = new ReconnectingWebSocket(host + '?mode=camera', [], {maxEnqueuedMessages: 0});
   socket.binaryType = 'arraybuffer';
   let connected = false;
   let state: CameraState = { custom: null, followPilotId: null };

@@ -2,7 +2,7 @@ import {
   type Lander, type MapLine, type PlayerInput,
   applyInput, updateLanderPhysics, checkCollision, determineLandingOutcome,
   isOutOfBounds, calculateLandingScore, MAP_WIDTH,
-} from "./simulation";
+} from "./simulation.js";
 
 export const FLIGHT_TICK_MS = 50;
 export const MAX_FRAME_GAP_MS = 1000;

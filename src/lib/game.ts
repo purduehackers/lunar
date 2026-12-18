@@ -4,7 +4,7 @@ import { createStatsScreen } from "./stats-screen";
 import type { SessionStats } from "./session-stats";
 import type { PlaySchedule } from "./play-schedule";
 import { createPlayScheduleScreen } from "./play-schedule-screen";
-import PartySocket from "partysocket";
+import ReconnectingWebSocket from "partysocket/ws";
 import { LocalFlight, FLIGHT_TICK_MS, MAX_FRAME_GAP_MS } from "./flight";
 import { reportedLander } from "./flight-protocol";
 import { RemoteLander } from "./remote-lander";
@@ -314,7 +314,7 @@ function drawArcadeBtn(
 
 export function startGame(
   canvas: HTMLCanvasElement,
-  relayHost: string,
+  socketUrl: string,
   options: { display?: boolean; name?: string } = {},
 ): () => void {
   const display = options.display === true;
@@ -457,13 +457,8 @@ export function startGame(
       localStorage.setItem("lunar-pilot-id", pilotId);
     } catch { /* Browser storage is optional. */ }
   }
-  const socket = new PartySocket({
-    host: relayHost,
-    party: "game-server",
-    room: "main",
-    maxEnqueuedMessages: 0,
-    query: display ? { mode: "display" } : { name: normalizeName(options.name) || "Pilot", pilotId },
-  });
+  const query = new URLSearchParams(display ? { mode: "display" } : { name: normalizeName(options.name) || "Pilot", pilotId });
+  const socket = new ReconnectingWebSocket(socketUrl + "?" + query, [], {maxEnqueuedMessages: 0});
 
   socket.binaryType = "arraybuffer";
 

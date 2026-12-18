@@ -21,7 +21,7 @@ function client(display = false) {
     sent = [];
     reconnects = 0;
     closed = 0;
-    constructor(options) { this.options = options; socketInstances.push(this); }
+    constructor(url, protocols, options) { this.options = options; socketInstances.push(this); }
     addEventListener(name, handler) { this.handlers.set(name, handler); }
     emit(name, event) { this.handlers.get(name)?.(event); }
     send(data) { assert.equal(this.readyState, 1, 'No offline sends'); this.sent.push(JSON.parse(data)); }
@@ -29,11 +29,11 @@ function client(display = false) {
     reconnect() { this.readyState = 0; this.reconnects++; }
   }
   const screen = () => { const view = { update: data => { view.latest = data; }, destroy() {}, hide() {}, toggle() {} }; screens.push(view); return view; };
-  const rt = runtime({ window, document, Element: class {}, FontFace: class { load() { return Promise.resolve(this); } },
+  const rt = runtime({ URLSearchParams, window, document, Element: class {}, FontFace: class { load() { return Promise.resolve(this); } },
     performance: { now: () => time }, localStorage: { getItem: () => null, setItem() {} },
     requestAnimationFrame: callback => { frame = callback; return 1; }, cancelAnimationFrame: () => {},
   }, {
-    partysocket: { default: Socket },
+    'partysocket/ws': { default: Socket },
     './play-schedule-screen': { createPlayScheduleScreen: screen },
     './stats-screen': { createStatsScreen: screen },
     './display-settings-screen': { createDisplaySettings: screen },

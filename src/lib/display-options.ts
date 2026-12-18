@@ -1,4 +1,4 @@
-import type { PilotStats } from './session-stats';
+import type { PilotStats } from './session-stats.js';
 export const LEADERBOARD_METRICS = {
   landed: 'NUMBER OF LANDS', crashed: 'NUMBER OF CRASHES', playedMs: 'TIME PLAYED', bestStreak: 'LONGEST LAND STREAK', streak: 'CURRENT LAND STREAK', fastestMs: 'FASTEST LANDING',
 } as const;
@@ -9,7 +9,7 @@ export function defaultDisplayOptions(): DisplayOptions {
 }
 export function validateDisplayOptions(current: DisplayOptions, patch: Partial<DisplayOptions>): DisplayOptions {
   const next = { ...current };
-  if (typeof patch.leaderboardStat === 'string' && Object.hasOwn(LEADERBOARD_METRICS, patch.leaderboardStat)) next.leaderboardStat = patch.leaderboardStat;
+  if (typeof patch.leaderboardStat === 'string' && Object.prototype.hasOwnProperty.call(LEADERBOARD_METRICS, patch.leaderboardStat)) next.leaderboardStat = patch.leaderboardStat;
   if (typeof patch.showLeaderboard === 'boolean') next.showLeaderboard = patch.showLeaderboard;
   if (typeof patch.showQr === 'boolean') next.showQr = patch.showQr;
   if (typeof patch.qrTitle === 'string') next.qrTitle = Array.from(patch.qrTitle.replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim()).slice(0, 48).join('') || 'SCAN TO PLAY';

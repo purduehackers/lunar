@@ -1,4 +1,4 @@
-// Optional integration check against an already running local relay.
+// Optional integration check against an already running local WebSocket function.
 // node tests/live-network.cjs http://127.0.0.1:4322
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -14,8 +14,9 @@ async function until(check, timeout = 5000) {
   throw new Error('Timed out waiting for local server evidence');
 }
 async function connect(mode, pilotId = randomUUID(), id = randomUUID()) {
-  const url = new URL(`/parties/game-server/main`, base);
+  const url = new URL(`/api/ws`, base);
   url.protocol = 'ws:';
+  if (process.argv[3] && !mode) url.port = process.argv[3];
   url.search = new URLSearchParams({ mode, pilotId, _pk: id, name: mode || 'Test Pilot' });
   const socket = new WebSocket(url);
   socket.binaryType = 'arraybuffer';

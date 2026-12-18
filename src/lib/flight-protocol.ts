@@ -1,5 +1,5 @@
-import type { Lander } from "./simulation";
-import type { FlightResult } from "./flight";
+import type { Lander } from "./simulation.js";
+import type { FlightResult } from "./flight.js";
 
 export type ReportedLander = Omit<Lander, "color">;
 export interface FlightUpdate {

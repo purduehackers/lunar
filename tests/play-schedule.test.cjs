@@ -17,7 +17,7 @@ function load(file) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, {
     exports,
-    require: name => load(path.resolve(path.dirname(file), name + '.ts')),
+    require: name => load(path.resolve(path.dirname(file), name.replace(/\.js$/, '') + '.ts')),
     Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
   });
   return exports;

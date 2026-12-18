@@ -1,0 +1,1 @@
+{ "functions": { "api/ws.ts": { "maxDuration": 800 } }, "regions": ["cle1"] }

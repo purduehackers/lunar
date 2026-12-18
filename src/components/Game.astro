@@ -174,7 +174,7 @@ const { display = false } = Astro.props;
 
       const canvas = document.getElementById("game") as HTMLCanvasElement;
       const form = document.getElementById("name-entry") as HTMLFormElement | null;
-      startExperience(canvas, import.meta.env.PUBLIC_RELAY_HOST || (import.meta.env.DEV ? "localhost:4322" : "lunar-relay.phack.sh"), form);
+      startExperience(canvas, import.meta.env.DEV ? "ws://127.0.0.1:4322/api/ws" : "wss://" + window.location.host + "/api/ws", form);
     </script>
   </body>
 </html>

@@ -1,4 +1,4 @@
-import type { RGB } from "./simulation";
+import type { RGB } from "./simulation.js";
 
 export const SHIP_COLORS: { name: string; color: RGB }[] = [
   { name: "GREEN", color: [0, 255, 100] },

@@ -1,11 +1,11 @@
-import { validateDisplayOptions, type DisplayOptions } from "../lib/display-options";
+import { validateDisplayOptions, type DisplayOptions } from "../lib/display-options.js";
 export interface Connection {
   id: string;
   send(data: string | ArrayBuffer): void;
   close(code: number, reason: string): void;
 }
-import { type RGB, type Lander, createDefaultLander } from "../lib/simulation";
-import { isFlightUpdate, reportedLander, type FlightUpdate } from "../lib/flight-protocol";
+import { type RGB, type Lander, createDefaultLander } from "../lib/simulation.js";
+import { isFlightUpdate, reportedLander, type FlightUpdate } from "../lib/flight-protocol.js";
 import {
   type BinaryPlayerEntry,
   type PlayerSnapshot,
@@ -13,13 +13,13 @@ import {
   encodeCrash,
   packFlags,
   hasStateChanged,
-} from "../lib/protocol";
+} from "../lib/protocol.js";
 
-import { updateCamera, type CameraState, type CameraCommand } from "../lib/camera";
-import { createSession, restoreSession, type SessionStats } from "../lib/session-stats";
-import { normalizeName } from "../lib/names";
-import { SHIP_COLORS } from "../lib/colors";
-import { getPlaySchedule, type PlaySchedule } from "../lib/play-schedule";
+import { updateCamera, type CameraState, type CameraCommand } from "../lib/camera.js";
+import { createSession, restoreSession, type SessionStats } from "../lib/session-stats.js";
+import { normalizeName } from "../lib/names.js";
+import { SHIP_COLORS } from "../lib/colors.js";
+import { getPlaySchedule, type PlaySchedule } from "../lib/play-schedule.js";
 
 const COLORS = SHIP_COLORS.map((ship) => ship.color);
 
@@ -636,7 +636,55 @@ export function createGame(
     state.stats = restoreSession(saved);
     syncPlaySchedule();
   }
+  // Only plain data crosses a function handoff. Rejoining pilots get fresh
+  // socket IDs, slots and authority tokens before sending flight updates.
+  function checkpoint() {
+    const {
+      seed,
+      roundId,
+      stage,
+      epoch,
+      roundStartedAt,
+      revealDeadline,
+      endgameDeadline,
+      intermissionDeadline,
+      camera,
+      colorIndex,
+      pausedAt,
+    } = state;
+    const flights = [...state.departed.values(), ...state.players.values()].map(
+      ({ connection, authority, ...flight }) => flight,
+    );
+    return {
+      seed,
+      roundId,
+      stage,
+      epoch,
+      roundStartedAt,
+      revealDeadline,
+      endgameDeadline,
+      intermissionDeadline,
+      camera,
+      colorIndex,
+      pausedAt,
+      flights,
+    };
+  }
+  function resume({ flights, ...round }: ReturnType<typeof checkpoint>) {
+    Object.assign(state, round);
+    for (const flight of flights) {
+      state.departed.set(flight.pilotId, {
+        ...flight,
+        authority: "",
+        connection: { id: "", send() {}, close() {} },
+      });
+    }
+    state.scheduleKey = "restoring";
+    syncPlaySchedule();
+  }
   return Object.assign(state, {
+    checkpoint,
+    resume,
     onConnect,
     onMessage,
     onClose,
