@@ -7,17 +7,6 @@ const { randomUUID } = require('node:crypto');
 
 let now = 0;
 class Clock extends Date { static now() { return now; } }
-class Server {
-  saved = new Map();
-  alarm = 0;
-  messages = [];
-  ctx = { storage: {
-    get: async key => structuredClone(this.saved.get(key)),
-    put: async (key, value) => this.saved.set(key, structuredClone(value)),
-    setAlarm: time => { this.alarm = time; },
-  } };
-  broadcast(message) { this.messages.push(message); }
-}
 const modules = new Map();
 function load(file) {
   file = path.resolve(file);
@@ -28,7 +17,7 @@ function load(file) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, {
     exports,
-    require: name => name === 'partyserver' ? { Server } : load(path.resolve(path.dirname(file), name + '.ts')),
+    require: name => load(path.resolve(path.dirname(file), name + '.ts')),
     Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
   });
   return exports;
@@ -67,10 +56,11 @@ for (const [start, current, next] of [
   assert.equal(schedule.changesAt, at(next), 'Uses Purdue time in winter and across DST transitions');
 }
 
-const { GameServer } = load('src/server/server.ts');
+const { createGame } = load('src/server/server.ts');
+const game = require('./helpers/game.cjs')(createGame);
 function connect(server, id, query) {
   const connection = { id, sent: [], send(message) { this.sent.push(JSON.parse(message)); }, close() {} };
-  server.onConnect(connection, { request: new Request('https://example.com/?' + query) });
+  server.onConnect(connection, new URLSearchParams(query));
   return connection;
 }
 function send(server, connection, data) { server.onMessage(connection, JSON.stringify(data)); }
@@ -80,15 +70,15 @@ function report(server, connection, patch = {}, result = null, elapsedMs = 50) {
 }
 async function setup(time, name = 'Hack Night') {
   now = at(time);
-  const server = new GameServer();
-  await server.onStart();
+  const server = game();
+
   const display = connect(server, 'display', 'mode=display');
   send(server, display, { type: 'start_session', name });
   return { server, display };
 }
 async function advance(server, time) {
   now = at(time);
-  await server.onAlarm();
+  await server.step();
 }
 
 (async () => {
@@ -107,11 +97,11 @@ async function advance(server, time) {
   assert.equal(JSON.stringify(ship), before, 'Pausing preserves the flight and clears thrust');
   assert.equal(ship.t, 0);
   assert.equal(ship.vr, 0);
-  assert.equal(server.alarm, at('2026-10-23T21:45:00-04:00'), 'Paused servers sleep until the next window');
+
   await advance(server, '2026-10-23T21:15:00-04:00');
   report(server, player, { t: 1, vr: -1, x: 200 });
   server.tick();
-  assert.equal(JSON.stringify(ship), before, 'Neither alarms nor input advance paused ships');
+  assert.equal(JSON.stringify(ship), before, 'Neither ticks nor input advance paused ships');
   assert.equal(ship.t, 0, 'Server rejects flight reports during pauses');
   assert.equal(server.stats.state.landed + server.stats.state.crashed, 0);
   const late = connect(server, 'late', `name=Late&pilotId=${randomUUID()}`);
@@ -134,7 +124,7 @@ async function advance(server, time) {
   assert.equal(server.stats.state.pilots.find(p => p.id === pilotId).fastestMs, 4200, 'Landing records exclude the entire pause');
   await advance(server, '2026-10-23T22:00:00-04:00');
   assert.equal(server.playSchedule.phase, 'paused', 'The next hour pauses again');
-  assert.equal(server.alarm, at('2026-10-23T22:45:00-04:00'));
+
   send(server, display, { type: 'options', sessionId: server.stats.state.id, name: 'Another Night' });
   assert.equal(server.playSchedule, null, 'Renaming out of Hack Night releases the pause');
   send(server, display, { type: 'options', sessionId: server.stats.state.id, name: 'Hack Night' });
@@ -150,7 +140,7 @@ async function advance(server, time) {
     server.stage = stage;
     const field = stage === 2 ? 'revealDeadline' : stage === 0 ? 'endgameDeadline' : 'intermissionDeadline';
     if (stage === 0) server.players.get('player').lander.a = 1;
-    if (stage === 1) server.stopTickLoop();
+
     server[field] = now + 3000;
     await advance(server, '2026-10-23T21:00:00-04:00');
     const joined = connect(server, 'joined', 'mode=display');
@@ -164,20 +154,19 @@ async function advance(server, time) {
 
   // No player needs to stay connected for the schedule to advance or survive a restart.
   const { server: idle } = await setup('2026-10-23T20:00:00-04:00');
-  assert.equal(idle.alarm, at('2026-10-23T21:00:00-04:00'));
+
   await advance(idle, '2026-10-23T21:10:00-04:00');
-  const restored = new GameServer();
-  restored.saved = idle.saved;
-  await restored.onStart();
+  const restored = game(idle.saved);
+
   assert.equal(restored.playSchedule.phase, 'paused');
-  assert.equal(restored.alarm, at('2026-10-23T21:45:00-04:00'));
+
   connect(restored, 'new-player', 'name=New');
   assert.equal(restored.stage, 1, 'A player joining an idle paused server cannot start a round');
   await advance(restored, '2026-10-23T21:45:00-04:00');
   assert.equal(restored.stage, 2, 'Waiting players start automatically when play opens');
   assert.equal(restored.revealDeadline, now + 1800);
   now = restored.stats.state.expiresAt;
-  await restored.onAlarm();
+  await restored.step();
   assert.equal(restored.stats, null);
   assert.equal(restored.playSchedule, null, 'Expiry removes the schedule');
 

@@ -7,17 +7,6 @@ const { randomUUID } = require('node:crypto');
 function runtime(extras = {}, overrides = {}) {
   let now = 1000;
   class Clock extends Date { static now() { return now; } }
-  class Server {
-    saved = new Map();
-    alarm = 0;
-    messages = [];
-    ctx = { storage: {
-      get: async key => structuredClone(this.saved.get(key)),
-      put: async (key, value) => this.saved.set(key, structuredClone(value)),
-      setAlarm: time => { this.alarm = time; },
-    } };
-    broadcast(message, exclude = []) { this.messages.push({ message, exclude }); }
-  }
   const modules = new Map();
   function load(file) {
     file = path.resolve(file);
@@ -28,7 +17,7 @@ function runtime(extras = {}, overrides = {}) {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText, {
       exports,
-      require: name => overrides[name] ?? (name === 'partyserver' ? { Server } : load(path.resolve(path.dirname(file), name + '.ts'))),
+      require: name => overrides[name] ?? load(path.resolve(path.dirname(file), name + '.ts')),
       Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
       ...extras,
     }, { filename: file });
@@ -36,7 +25,7 @@ function runtime(extras = {}, overrides = {}) {
   }
   function connect(server, id, query = '') {
     const connection = { id, sent: [], send(message) { this.sent.push(typeof message === 'string' ? JSON.parse(message) : message); }, close(code, reason) { this.closed = { code, reason }; } };
-    server.onConnect(connection, { request: new Request('https://example.com/?' + query) });
+    server.onConnect(connection, new URLSearchParams(query));
     return connection;
   }
   function report(server, connection, patch = {}) {

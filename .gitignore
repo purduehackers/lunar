@@ -24,3 +24,6 @@ pnpm-debug.log*
 .idea/
 
 .wrangler
+.vercel
+session.json*
+.env*

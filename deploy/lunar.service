@@ -1,0 +1,16 @@
+[Unit]
+Description=Lunar multiplayer relay
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/share/lunar
+ExecStart=%h/.local/share/lunar/relay
+Environment=PORT=18791
+Environment=GAME_ORIGIN=https://lunar-kohl-eight.vercel.app
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

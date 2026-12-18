@@ -314,7 +314,7 @@ function drawArcadeBtn(
 
 export function startGame(
   canvas: HTMLCanvasElement,
-  workerHost: string,
+  relayHost: string,
   options: { display?: boolean; name?: string } = {},
 ): () => void {
   const display = options.display === true;
@@ -458,7 +458,7 @@ export function startGame(
     } catch { /* Browser storage is optional. */ }
   }
   const socket = new PartySocket({
-    host: workerHost,
+    host: relayHost,
     party: "game-server",
     room: "main",
     maxEnqueuedMessages: 0,

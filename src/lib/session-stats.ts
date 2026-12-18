@@ -25,57 +25,76 @@ export interface SessionStats {
   crashed: number;
   pilots: PilotStats[];
 }
-export class SessionTracker {
-  state: SessionStats;
-  static create(id: string, name: string, now = Date.now()): SessionTracker {
-    return new SessionTracker({ options: defaultDisplayOptions(), id, name, expiresAt: now + SESSION_DURATION_MS, startedAt: now, updatedAt: now, joined: 0, landed: 0, crashed: 0, pilots: [] });
+export function createSession(id: string, name: string, now = Date.now()) {
+  return restoreSession({
+    options: defaultDisplayOptions(),
+    id,
+    name,
+    expiresAt: now + SESSION_DURATION_MS,
+    startedAt: now,
+    updatedAt: now,
+    joined: 0,
+    landed: 0,
+    crashed: 0,
+    pilots: [],
+  });
+}
+export function restoreSession(state: SessionStats) {
+  state.options ??= defaultDisplayOptions();
+  // Active connections cannot survive a server restart.
+  for (const pilot of state.pilots) {
+    if (pilot.connections) pilot.playedMs += Math.max(0, state.updatedAt - pilot.activeSince);
+    pilot.connections = 0;
+    pilot.activeSince = 0;
   }
-  constructor(saved: SessionStats) {
-    this.state = saved;
-    this.state.options ??= defaultDisplayOptions();
-    // Active connections cannot survive a server restart.
-    for (const pilot of this.state.pilots) {
-      if (pilot.connections) pilot.playedMs += Math.max(0, this.state.updatedAt - pilot.activeSince);
-      pilot.connections = 0;
-      pilot.activeSince = 0;
-    }
-  }
-  join(id: string, name: string, now = Date.now()): void {
-    let pilot = this.state.pilots.find(p => p.id === id);
+  function join(id: string, name: string, now = Date.now()): void {
+    let pilot = state.pilots.find((p) => p.id === id);
     if (!pilot) {
-      pilot = { id, name, landed: 0, crashed: 0, streak: 0, bestStreak: 0, fastestMs: null, playedMs: 0, activeSince: 0, connections: 0 };
-      this.state.pilots.push(pilot);
-      this.state.joined++;
+      pilot = {
+        id,
+        name,
+        landed: 0,
+        crashed: 0,
+        streak: 0,
+        bestStreak: 0,
+        fastestMs: null,
+        playedMs: 0,
+        activeSince: 0,
+        connections: 0,
+      };
+      state.pilots.push(pilot);
+      state.joined++;
     }
     pilot.name = name;
     if (!pilot.connections) pilot.activeSince = now;
     pilot.connections++;
   }
-  leave(id: string, now = Date.now()): void {
-    const pilot = this.state.pilots.find(p => p.id === id);
+  function leave(id: string, now = Date.now()): void {
+    const pilot = state.pilots.find((p) => p.id === id);
     if (!pilot || !pilot.connections) return;
     if (--pilot.connections === 0) {
       pilot.playedMs += Math.max(0, now - pilot.activeSince);
       pilot.activeSince = 0;
     }
   }
-  outcome(id: string, landed: boolean, elapsedMs: number): void {
-    const pilot = this.state.pilots.find(p => p.id === id);
+  function outcome(id: string, landed: boolean, elapsedMs: number): void {
+    const pilot = state.pilots.find((p) => p.id === id);
     if (!pilot) return;
     if (landed) {
-      this.state.landed++;
+      state.landed++;
       pilot.landed++;
       pilot.streak++;
       pilot.bestStreak = Math.max(pilot.bestStreak, pilot.streak);
       pilot.fastestMs = Math.min(pilot.fastestMs ?? Infinity, Math.max(0, elapsedMs));
     } else {
-      this.state.crashed++;
+      state.crashed++;
       pilot.crashed++;
       pilot.streak = 0;
     }
   }
-  snapshot(now = Date.now()): SessionStats {
-    this.state.updatedAt = now;
-    return structuredClone(this.state);
+  function snapshot(now = Date.now()): SessionStats {
+    state.updatedAt = now;
+    return structuredClone(state);
   }
+  return { state, join, leave, outcome, snapshot };
 }

@@ -6,17 +6,6 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 let now = 1000;
 class Clock extends Date { static now() { return now; } }
-class Server {
-  saved = new Map();
-  alarm = 0;
-  messages = [];
-  ctx = { storage: {
-    get: async key => structuredClone(this.saved.get(key)),
-    put: async (key, value) => this.saved.set(key, structuredClone(value)),
-    setAlarm: time => { this.alarm = time; },
-  } };
-  broadcast(message) { this.messages.push(message); }
-}
 const modules = new Map();
 function load(file) {
   file = path.resolve(file);
@@ -27,19 +16,20 @@ function load(file) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, {
     exports,
-    require: name => name === 'partyserver' ? { Server } : load(path.resolve(path.dirname(file), name + '.ts')),
+    require: name => load(path.resolve(path.dirname(file), name + '.ts')),
     Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
   });
   return exports;
 }
 (async () => {
-  const { GameServer } = load('src/server/server.ts');
-  const server = new GameServer();
-  await server.onStart();
+  const { createGame } = load('src/server/server.ts');
+const game = require('./helpers/game.cjs')(createGame);
+  const server = game();
+
   assert.equal(server.stats, null);
   function connect(id, query) {
     const connection = { id, sent: [], send(message) { this.sent.push(JSON.parse(message)); }, close(code, reason) { this.closed = { code, reason }; } };
-    server.onConnect(connection, { request: new Request('https://example.com/?' + query) });
+    server.onConnect(connection, new URLSearchParams(query));
     return connection;
   }
   const pilotId = randomUUID();
@@ -80,18 +70,17 @@ function load(file) {
   assert.equal(server.stats.state.joined, 2, 'Same name with different UUID counts separately');
   server.onClose(returning);
   server.onClose(different);
-  assert.equal(server.alarm, Math.min(expiry, server.playSchedule.changesAt), 'The next schedule boundary or expiry remains scheduled with no players');
-  const restored = new GameServer();
-  restored.saved = server.saved;
-  await restored.onStart();
+
+  const restored = game(server.saved);
+
   assert.equal(restored.stats.state.id, firstId);
   assert.equal(restored.stats.state.options.showQr, false, 'Display settings survive restart');
   assert.equal(restored.stats.state.expiresAt, expiry, 'Restart does not extend session');
   now = expiry;
-  await server.onAlarm();
+  await server.step();
   assert.equal(server.stats, null, 'Idle session expires automatically');
   assert.equal(server.saved.get('session-stats'), null);
-  assert.ok(server.messages.some(m => typeof m === 'string' && JSON.parse(m).type === 'stats' && JSON.parse(m).stats === null));
+  assert.ok(server.messages.some(m => typeof m.message === 'string' && JSON.parse(m.message).type === 'stats' && JSON.parse(m.message).stats === null));
   server.onMessage(display, JSON.stringify({ type: 'start_session', name: 'Next Night' }));
   assert.notEqual(server.stats.state.id, firstId);
   assert.equal(server.stats.state.joined, 0);

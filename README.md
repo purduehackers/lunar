@@ -2,7 +2,7 @@
 
 Multiplayer lunar lander game. Land your spacecraft on procedurally generated terrain — or crash trying and leave a grave for everyone to see.
 
-Built with Astro, PartyServer (Cloudflare Durable Objects), and canvas.
+Vercel serves three static Astro pages. One Bun process on phack.sh relays WebSocket messages for the shared room.
 
 Each browser owns its lander's physics, fuel, collisions, landing/crash result, and landing score. Physics runs at a fixed 20 Hz regardless of display refresh rate; drawing remains smooth between ticks. The server accepts and relays state at 20 Hz, aggregates scores and session stats, and controls terrain seeds, rounds, play windows, and shared cameras. Remote ships smooth received positions with at most 150 ms of extrapolation. Server echoes never replace the owning browser's current simulation.
 
@@ -36,7 +36,7 @@ The first visit to `/display` without an active session asks for a session name.
 
 The display tracks unique ships, successful landings, crashes, fastest landing, longest successful landing streak, most landings, most crashes, and longest time connected. Ships joined counts each saved browser UUID once per session, including across reconnects and multiple tabs. Names are labels, so two browsers with the same name remain separate ships. Spectator displays do not count. Landing times begin when gameplay starts (or when a player joins an active round), excluding terrain mapping. A crash resets the pilot's current streak; the longest streak remains their record. Incomplete flights do not count as landings or crashes.
 
-Pilot records use a saved browser ID, so reconnecting or changing a name preserves totals in the same browser. Connected time accumulates across visits, excludes time offline, and counts overlapping tabs once. Active session records are saved in Durable Object storage and survive display refreshes and server restarts until their original expiry time. Tracking starts with this feature; earlier flights cannot be recovered.
+Pilot records use a saved browser ID, so reconnecting or changing a name preserves totals in the same browser. Connected time accumulates across visits, excludes time offline, and counts overlapping tabs once. Active session records are saved in session.json on the relay host and survive display refreshes and server restarts until their original expiry time. Tracking starts with this feature; earlier flights cannot be recovered.
 
 Run `node tests/session-stats.test.cjs` and `node tests/session-lifecycle.test.cjs` to check stats accounting, unique ships, session creation, and expiry.
 
@@ -50,15 +50,16 @@ Run `node tests/play-schedule.test.cjs` to check schedule boundaries, overnight 
 
 ## Development
 
-```sh
-bun install
-bun dev
-```
+Run `bun install`, then `bun run relay` and `bun dev` in separate terminals. Open http://localhost:4321. The relay listens on loopback port 4322. Set `SESSION_FILE` to choose where the relay saves the current session.
 
-Run `bun run test` for physics, client-loop, relay, lifecycle, schedule, camera, and stats checks. With the dev server running, run `bun run test:network http://127.0.0.1:4321` for real WebSocket checks in an isolated local room (two pilots, spectators, reconnects, results, and new rounds). The flight protocol changed with client authority; publish the browser bundle and server together when deploying.
+Run `bun run test`, `bun run typecheck`, and `bun run build`. Run `bun run test:network` with a fresh local relay. This plays a real round in its only room and writes test scores. Use a temporary session file for the test.
 
-## Deploy
+## Deployment
 
-```sh
-bun run deploy
-```
+Vercel builds the static site from this repository in the Purdue Hackers Lunar project. The production pages connect to `wss://lunar-relay.phack.sh/parties/game-server/main`. To target a different server, set `PUBLIC_RELAY_HOST` at build time and allow the site origin with `GAME_ORIGIN` on that server.
+
+Run `./deploy/relay.sh` with Bun and SSH access to `hackers` to replace the Linux binary and restart the user service. This resets active flights. The relay stores the current session in `~/.local/share/lunar/session.json` and replaces it atomically. A single process owns all connections and round timers. Run only one replica.
+
+Caddy forwards the relay hostname to 127.0.0.1:18791. The route in `deploy/lunar.caddyfile` is installed in `/etc/caddy/Caddyfile.d/u-ray.caddyfile` on phack.sh. Only changes to that route need a Caddy reload. Keep the relay hostname and its TLS coverage when moving phack.sh DNS.
+
+Check the running service with `ssh hackers 'systemctl --user status lunar'` and `curl -fsS https://lunar-relay.phack.sh/health`.

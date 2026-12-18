@@ -1,4 +1,4 @@
-// Optional integration check against an already running local Astro/PartyServer.
+// Optional integration check against an already running local relay.
 // node tests/live-network.cjs http://127.0.0.1:4322
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -6,7 +6,6 @@ const { runtime } = require('./helpers/runtime.cjs');
 const { decodeWorldUpdate, MSG_WORLD, MSG_CRASH } = runtime().load('src/lib/protocol.ts');
 const base = new URL(process.argv[2] ?? 'http://127.0.0.1:4322');
 assert.ok(['127.0.0.1', 'localhost'].includes(base.hostname), 'Integration checks run only on a local server');
-const room = `authority-test-${randomUUID()}`;
 const clients = [];
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check, timeout = 5000) {
@@ -15,7 +14,7 @@ async function until(check, timeout = 5000) {
   throw new Error('Timed out waiting for local server evidence');
 }
 async function connect(mode, pilotId = randomUUID(), id = randomUUID()) {
-  const url = new URL(`/parties/game-server/${room}`, base);
+  const url = new URL(`/parties/game-server/main`, base);
   url.protocol = 'ws:';
   url.search = new URLSearchParams({ mode, pilotId, _pk: id, name: mode || 'Test Pilot' });
   const socket = new WebSocket(url);
@@ -31,7 +30,7 @@ async function connect(mode, pilotId = randomUUID(), id = randomUUID()) {
   socket.addEventListener('close', e => { client.closed = e.code; });
   socket.addEventListener('error', e => { client.error = String(e.message); });
   client.init = await until(() => client.messages.find(m => m.type === 'init'));
-  return client;
+  client.id = client.init.id; return client;
 }
 function send(client, data) { client.socket.send(JSON.stringify(data)); }
 function report(client, lander, result = null, extra = {}) {
@@ -83,5 +82,5 @@ function report(client, lander, result = null, extra = {}) {
   const fresh = await connect('display');
   assert.equal(fresh.init.stats.landed, 1, 'Duplicate outcomes remain single-counted across real reconnects');
   assert.equal(fresh.init.stats.crashed, 1);
-  console.log('Live PartyServer WebSocket checks passed: two pilots, spectator snapshots, no server simulation, same-ID takeover, stale-token rejection, outcomes, disconnect/reconnect and new rounds.');
+  console.log('Live WebSocket checks passed: two pilots, spectator snapshots, no server simulation, same-ID takeover, stale-token rejection, outcomes, disconnect/reconnect and new rounds.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { for (const c of clients) c.socket.close(); });

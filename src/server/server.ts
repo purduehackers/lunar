@@ -1,10 +1,10 @@
 import { validateDisplayOptions, type DisplayOptions } from "../lib/display-options";
-import { Server, type Connection } from "partyserver";
-import {
-  type RGB,
-  type Lander,
-  createDefaultLander,
-} from "../lib/simulation";
+export interface Connection {
+  id: string;
+  send(data: string | ArrayBuffer): void;
+  close(code: number, reason: string): void;
+}
+import { type RGB, type Lander, createDefaultLander } from "../lib/simulation";
 import { isFlightUpdate, reportedLander, type FlightUpdate } from "../lib/flight-protocol";
 import {
   type BinaryPlayerEntry,
@@ -16,7 +16,7 @@ import {
 } from "../lib/protocol";
 
 import { updateCamera, type CameraState, type CameraCommand } from "../lib/camera";
-import { SessionTracker, type SessionStats } from "../lib/session-stats";
+import { createSession, restoreSession, type SessionStats } from "../lib/session-stats";
 import { normalizeName } from "../lib/names";
 import { SHIP_COLORS } from "../lib/colors";
 import { getPlaySchedule, type PlaySchedule } from "../lib/play-schedule";
@@ -25,7 +25,6 @@ const COLORS = SHIP_COLORS.map((ship) => ship.color);
 
 const TERRAIN_REVEAL_MS = 1800;
 
-const TICK_MS = 50; // 20 Hz
 const SILENT_CLIENT_MS = 15000;
 const MAX_PLAYERS = 255; // uint8 slot limit in binary protocol
 
@@ -33,7 +32,13 @@ function randomSeed(): number {
   return Math.floor(Math.random() * 2147483647);
 }
 
-type ClientMessage = FlightUpdate | { type: "suspend"; authority: string } | { type: "options"; sessionId: string; name?: string; options?: Partial<DisplayOptions> } | { type: "camera"; command: CameraCommand } | { type: "start_session"; name: string } | { type: "quit_session"; sessionId: string };
+type ClientMessage =
+  | FlightUpdate
+  | { type: "suspend"; authority: string }
+  | { type: "options"; sessionId: string; name?: string; options?: Partial<DisplayOptions> }
+  | { type: "camera"; command: CameraCommand }
+  | { type: "start_session"; name: string }
+  | { type: "quit_session"; sessionId: string };
 
 interface PlayerState {
   connection: Connection;
@@ -51,212 +56,184 @@ interface PlayerState {
   slot: number;
 }
 
-export class GameServer extends Server<Env> {
-  stats: SessionTracker | null = null;
-  displays = new Set<string>();
-  controllers = new Set<string>();
-  camera: CameraState = { custom: null, followPilotId: null };
+export function createGame(
+  broadcast: (data: string | ArrayBuffer, exclude?: string[]) => void,
+  save: (stats: SessionStats | null) => void,
+  saved?: SessionStats | null,
+) {
+  const state = {
+    stats: null as ReturnType<typeof createSession> | null,
+    displays: new Set<string>(),
+    controllers: new Set<string>(),
+    camera: { custom: null, followPilotId: null } as CameraState,
+    lastStatsSent: 0,
+    roundStartedAt: 0,
+    playSchedule: null as PlaySchedule | null,
+    scheduleKey: "",
+    pausedAt: null as number | null,
+    seed: randomSeed(),
+    roundId: randomSeed(),
+    epoch: 0,
+    stage: 1,
+    colorIndex: 0,
+    nextSlot: 0,
+    freeSlots: [] as number[],
+    players: new Map<string, PlayerState>(),
+    // Keep accepted flights for reconnects until the round ends.
+    departed: new Map<string, PlayerState>(),
+    prevSent: new Map<string, PlayerSnapshot>(),
+    revealDeadline: 0,
+    endgameDeadline: 0,
+    intermissionDeadline: 0,
+  };
 
-  publishCamera(): void {
-    this.broadcast(JSON.stringify({ type: "camera", camera: this.camera, ships: Array.from(this.players.values(), p => ({ pilotId: p.pilotId, name: p.name, color: p.color })) }));
+  function publishCamera(): void {
+    broadcast(
+      JSON.stringify({
+        type: "camera",
+        camera: state.camera,
+        ships: Array.from(state.players.values(), (p) => ({
+          pilotId: p.pilotId,
+          name: p.name,
+          color: p.color,
+        })),
+      }),
+    );
   }
-  lastStatsSent = 0;
-  roundStartedAt = 0;
-  playSchedule: PlaySchedule | null = null;
-  scheduleKey = "";
-  pausedAt: number | null = null;
 
-  async onStart(): Promise<void> {
-    const saved = await this.ctx.storage.get<SessionStats>("session-stats");
-    if (saved?.id && saved.name && saved.expiresAt > Date.now()) {
-      this.stats = new SessionTracker(saved);
-      this.syncPlaySchedule();
-      this.scheduleNextAlarm();
-    } else {
-      await this.ctx.storage.put("session-stats", null);
+  function expireSession(): void {
+    if (state.stats && Date.now() >= state.stats.state.expiresAt) {
+      quitSession();
     }
   }
 
-  expireSession(): void {
-    if (this.stats && Date.now() >= this.stats.state.expiresAt) {
-      this.quitSession();
-    }
+  function quitSession(): void {
+    state.stats = null;
+    publishStats();
+    syncPlaySchedule();
   }
 
-  quitSession(): void {
-    this.stats = null;
-    this.publishStats();
-    this.syncPlaySchedule();
-    this.scheduleNextAlarm();
+  function publishStats(): void {
+    const stats = state.stats?.snapshot() ?? null;
+    broadcast(JSON.stringify({ type: "stats", stats }));
+    save(stats);
+    state.lastStatsSent = Date.now();
   }
 
-  publishStats(): void {
-    const stats = this.stats?.snapshot() ?? null;
-    this.broadcast(JSON.stringify({ type: "stats", stats }));
-    void this.ctx.storage.put("session-stats", stats);
-    this.lastStatsSent = Date.now();
+  function startSession(name: string): void {
+    if (state.stats) return;
+    state.stats = createSession(crypto.randomUUID(), name);
+    for (const player of [...state.players.values(), ...state.departed.values()])
+      player.statsFlightBase = player.elapsedMs;
+    for (const player of state.players.values()) state.stats.join(player.pilotId, player.name);
+    publishStats();
+    syncPlaySchedule();
   }
 
-  startSession(name: string): void {
-    if (this.stats) return;
-    this.stats = SessionTracker.create(crypto.randomUUID(), name);
-    for (const player of [...this.players.values(), ...this.departed.values()]) player.statsFlightBase = player.elapsedMs;
-    for (const player of this.players.values()) this.stats.join(player.pilotId, player.name);
-    this.publishStats();
-    this.syncPlaySchedule();
-    this.scheduleNextAlarm();
-  }
-
-  syncPlaySchedule(now = Date.now()): void {
-    const session = this.stats?.state ?? null;
+  function syncPlaySchedule(now = Date.now()): void {
+    const session = state.stats?.state ?? null;
     const key = session ? `${session.id}:${session.name}` : "";
-    if (key === this.scheduleKey && (!this.playSchedule || now < this.playSchedule.changesAt)) return;
-    this.scheduleKey = key;
+    if (key === state.scheduleKey && (!state.playSchedule || now < state.playSchedule.changesAt))
+      return;
+    state.scheduleKey = key;
     const next = getPlaySchedule(session, now);
-    const wasPaused = this.pausedAt !== null;
-    this.playSchedule = next;
+    const wasPaused = state.pausedAt !== null;
+    state.playSchedule = next;
 
     if (next?.phase === "paused" && !wasPaused) {
-      this.epoch++;
-      this.pausedAt = now;
-      for (const player of this.players.values()) {
+      state.epoch++;
+      state.pausedAt = now;
+      for (const player of state.players.values()) {
         player.lander.t = 0;
         player.lander.vr = 0;
       }
-      this.prevSent.clear();
-    } else if (next?.phase !== "paused" && this.pausedAt !== null) {
-      this.epoch++;
-      const duration = now - this.pausedAt;
-      for (const player of this.players.values()) {
-        player.joinedAt += now - Math.max(this.pausedAt, player.joinedAt);
+      state.prevSent.clear();
+    } else if (next?.phase !== "paused" && state.pausedAt !== null) {
+      state.epoch++;
+      const duration = now - state.pausedAt;
+      for (const player of state.players.values()) {
+        player.joinedAt += now - Math.max(state.pausedAt, player.joinedAt);
         player.lastSeenAt = now;
       }
       // Landing records and all round deadlines exclude time spent paused.
-      if (this.roundStartedAt > 0) {
+      if (state.roundStartedAt > 0) {
         const startedAt = session?.startedAt ?? 0;
-        this.roundStartedAt = Math.max(this.roundStartedAt, startedAt) + now - Math.max(this.pausedAt, startedAt);
+        state.roundStartedAt =
+          Math.max(state.roundStartedAt, startedAt) + now - Math.max(state.pausedAt, startedAt);
       }
-      if (this.revealDeadline > 0) this.revealDeadline += duration;
-      if (this.endgameDeadline > 0) this.endgameDeadline += duration;
-      if (this.intermissionDeadline > 0) this.intermissionDeadline += duration;
-      this.pausedAt = null;
+      if (state.revealDeadline > 0) state.revealDeadline += duration;
+      if (state.endgameDeadline > 0) state.endgameDeadline += duration;
+      if (state.intermissionDeadline > 0) state.intermissionDeadline += duration;
+      state.pausedAt = null;
     }
 
-    this.broadcast(JSON.stringify({ type: "play_schedule", schedule: next, epoch: this.epoch }));
-    if (wasPaused && this.pausedAt === null) {
-      if (this.stage === 1 && !this.intermissionDeadline && this.players.size > 0) this.beginNewRound();
-      else this.checkEndgame();
+    broadcast(JSON.stringify({ type: "play_schedule", schedule: next, epoch: state.epoch }));
+    if (wasPaused && state.pausedAt === null) {
+      if (state.stage === 1 && !state.intermissionDeadline && state.players.size > 0)
+        beginNewRound();
+      else checkEndgame();
     }
-    this.scheduleNextAlarm();
   }
 
-  seed = randomSeed();
-  roundId = randomSeed();
-  epoch = 0;
-  stage = 1; // 0=playing, 1=waiting, 2=drawing terrain
-  colorIndex = 0;
-  nextSlot = 0;
-  freeSlots: number[] = [];
-  players = new Map<string, PlayerState>();
-  // Retain accepted flights through disconnects until this round ends. Detached
-  // ships never block the round; terminal states also prevent duplicate results.
-  departed = new Map<string, PlayerState>();
-  prevSent = new Map<string, PlayerSnapshot>();
-  tickRunning = false;
-
-  // Timers tracked as absolute timestamps (checked each tick)
-  revealDeadline = 0;
-  endgameDeadline = 0; // 0 = not active
-  intermissionDeadline = 0; // 0 = not active
-
-  allocSlot(): number {
-    if (this.freeSlots.length > 0) return this.freeSlots.pop()!;
-    if (this.nextSlot >= MAX_PLAYERS) return -1;
-    return this.nextSlot++;
+  function allocSlot(): number {
+    if (state.freeSlots.length > 0) return state.freeSlots.pop()!;
+    if (state.nextSlot >= MAX_PLAYERS) return -1;
+    return state.nextSlot++;
   }
 
-  // ── Alarm-based tick loop ────────────────────────────────────
-
-  scheduleNextAlarm(): void {
-    const next = Math.min(
-      this.pausedAt === null && (this.tickRunning || this.intermissionDeadline > 0) ? Date.now() + TICK_MS : Infinity,
-      this.playSchedule?.changesAt ?? Infinity,
-      this.stats?.state.expiresAt ?? Infinity,
-    );
-    if (Number.isFinite(next)) this.ctx.storage.setAlarm(next);
-  }
-
-  startTickLoop(): void {
-    if (this.tickRunning) return;
-    this.tickRunning = true;
-    this.scheduleNextAlarm();
-  }
-
-  stopTickLoop(): void {
-    this.tickRunning = false;
-  }
-
-  async onAlarm(): Promise<void> {
-    this.expireSession();
-    this.syncPlaySchedule();
-    if (this.pausedAt !== null) {
-      this.scheduleNextAlarm();
-      return;
-    }
+  function step() {
+    expireSession();
+    syncPlaySchedule();
+    if (state.pausedAt !== null) return;
     // Handle intermission → new round transition (can happen while tick is stopped)
-    if (this.intermissionDeadline > 0 && Date.now() >= this.intermissionDeadline) {
-      this.intermissionDeadline = 0;
-      this.beginNewRound();
+    if (state.intermissionDeadline > 0 && Date.now() >= state.intermissionDeadline) {
+      state.intermissionDeadline = 0;
+      beginNewRound();
       return;
     }
 
-    if (!this.tickRunning) {
-      // If we're in intermission, keep alarm going to check deadline
-      if (this.intermissionDeadline > 0 || this.stats) {
-        this.scheduleNextAlarm();
-      }
-      return;
-    }
-
-    if (this.stage === 2) {
-      if (Date.now() >= this.revealDeadline) {
-        this.stage = 0;
-        this.roundStartedAt = Date.now();
-        this.revealDeadline = 0;
-        for (const player of this.players.values()) player.lastSeenAt = Date.now();
-        this.broadcast(JSON.stringify({ type: "stage", stage: 0, roundId: this.roundId }));
+    if (!state.players.size || state.stage === 1) return;
+    if (state.stage === 2) {
+      if (Date.now() >= state.revealDeadline) {
+        state.stage = 0;
+        state.roundStartedAt = Date.now();
+        state.revealDeadline = 0;
+        for (const player of state.players.values()) player.lastSeenAt = Date.now();
+        broadcast(JSON.stringify({ type: "stage", stage: 0, roundId: state.roundId }));
       } else {
-        this.scheduleNextAlarm();
         return;
       }
     }
 
     // Handle endgame countdown
-    if (this.endgameDeadline > 0 && Date.now() >= this.endgameDeadline) {
-      this.endgameDeadline = 0;
-      this.enterIntermission();
+    if (state.endgameDeadline > 0 && Date.now() >= state.endgameDeadline) {
+      state.endgameDeadline = 0;
+      enterIntermission();
       return;
     }
 
-    this.tick();
-    if (Date.now() - this.lastStatsSent >= 1000) this.publishStats();
-    this.scheduleNextAlarm();
+    tick();
+    if (state.stats && Date.now() - state.lastStatsSent >= 1000) publishStats();
   }
 
-  tick(): void {
-    if (this.pausedAt !== null || this.stage !== 0 || this.players.size === 0) return;
+  function tick(): void {
+    if (state.pausedAt !== null || state.stage !== 0 || state.players.size === 0) return;
 
     // A suspended browser cannot simulate. Remove its active ship without
     // inventing a crash, even if the underlying socket never delivers a close.
-    for (const ps of this.players.values()) {
+    for (const ps of state.players.values()) {
       if (ps.lander.a !== 0 || Date.now() - ps.lastSeenAt < SILENT_CLIENT_MS) continue;
-      this.onClose(ps.connection);
-      try { ps.connection.close(4002, "Flight suspended; reconnect to resume"); } catch { /* Already closed. */ }
+      onClose(ps.connection);
+      try {
+        ps.connection.close(4002, "Flight suspended; reconnect to resume");
+      } catch {
+        /* Already closed. */
+      }
     }
 
     // Broadcast world snapshot (binary, delta-compressed)
     const entries: BinaryPlayerEntry[] = [];
-    for (const [id, ps] of this.players) {
+    for (const [id, ps] of state.players) {
       const curr: PlayerSnapshot = {
         x: ps.lander.x,
         y: ps.lander.y,
@@ -270,10 +247,10 @@ export class GameServer extends Server<Env> {
         score: ps.score,
       };
 
-      const prev = this.prevSent.get(id);
+      const prev = state.prevSent.get(id);
       if (prev && !hasStateChanged(prev, curr)) continue;
 
-      this.prevSent.set(id, curr);
+      state.prevSent.set(id, curr);
       entries.push({
         slot: ps.slot,
         flags: packFlags(ps.lander.t, ps.lander.a),
@@ -289,50 +266,58 @@ export class GameServer extends Server<Env> {
     }
 
     if (entries.length > 0) {
-      this.broadcast(encodeWorldUpdate(this.roundId, entries));
+      broadcast(encodeWorldUpdate(state.roundId, entries));
     }
-    this.checkEndgame();
+    checkEndgame();
   }
 
   // ── Connection Lifecycle ─────────────────────────────────────
 
-  onConnect(connection: Connection, context: { request: Request }): void {
-    this.expireSession();
-    this.syncPlaySchedule();
-    const query = new URL(context.request.url).searchParams;
+  function onConnect(connection: Connection, query: URLSearchParams): void {
+    expireSession();
+    syncPlaySchedule();
+
     const controller = query.get("mode") === "camera";
     const spectator = query.get("mode") === "display" || controller;
-    if (controller) this.controllers.add(connection.id);
-    if (spectator && !controller) this.displays.add(connection.id);
+    if (controller) state.controllers.add(connection.id);
+    if (spectator && !controller) state.displays.add(connection.id);
     const name = normalizeName(query.get("name")) || "Pilot";
     const requestedId = query.get("pilotId") ?? "";
-    const pilotId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId) ? requestedId : connection.id;
+    const pilotId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      requestedId,
+    )
+      ? requestedId
+      : connection.id;
     // A browser UUID owns one active ship. Transfer it before closing its old socket,
     // so delayed close/error callbacks cannot delete the replacement connection.
     let transferredSlot: number | undefined;
-    let previous: PlayerState | undefined = spectator ? undefined : this.departed.get(pilotId);
-    if (!spectator) this.departed.delete(pilotId);
+    let previous: PlayerState | undefined = spectator ? undefined : state.departed.get(pilotId);
+    if (!spectator) state.departed.delete(pilotId);
     if (!spectator) {
-      for (const [id, player] of this.players) {
+      for (const [id, player] of state.players) {
         if (player.pilotId !== pilotId && id !== connection.id) continue;
-        if (previous && this.players.has(previous.connection.id) && previous.slot !== player.slot) this.freeSlots.push(previous.slot);
+        if (previous && state.players.has(previous.connection.id) && previous.slot !== player.slot)
+          state.freeSlots.push(previous.slot);
         previous = player;
         transferredSlot = player.slot;
-        this.players.delete(id);
-        this.prevSent.delete(id);
-        this.stats?.leave(player.pilotId);
-        this.broadcast(JSON.stringify({ type: "player_leave", id }));
+        state.players.delete(id);
+        state.prevSent.delete(id);
+        state.stats?.leave(player.pilotId);
+        broadcast(JSON.stringify({ type: "player_leave", id }));
         if (player.connection !== connection) {
           try {
             player.connection.send(JSON.stringify({ type: "superseded" }));
             player.connection.close(4001, "Ship opened in another tab");
-          } catch { /* The previous socket may already be disconnected. */ }
+          } catch {
+            /* The previous socket may already be disconnected. */
+          }
         }
       }
     }
-    const color: RGB = previous?.color ?? (spectator ? [255, 255, 255] : COLORS[this.colorIndex % COLORS.length]);
-    if (!spectator && !previous) this.colorIndex++;
-    const slot = spectator ? -1 : transferredSlot ?? this.allocSlot();
+    const color: RGB =
+      previous?.color ?? (spectator ? [255, 255, 255] : COLORS[state.colorIndex % COLORS.length]);
+    if (!spectator && !previous) state.colorIndex++;
+    const slot = spectator ? -1 : (transferredSlot ?? allocSlot());
 
     if (!spectator && slot === -1) {
       connection.close(4000, "Server full");
@@ -340,29 +325,12 @@ export class GameServer extends Server<Env> {
     }
 
     // Transition from waiting → playing before building init payload
-    const wasWaiting = !spectator && this.stage === 1 && !this.intermissionDeadline && this.pausedAt === null;
-    if (wasWaiting) {
-      this.seed = randomSeed();
-      this.stage = 2;
-      this.revealDeadline = Date.now() + TERRAIN_REVEAL_MS;
-      this.roundId = (this.roundId + 1) >>> 0;
-      this.departed.clear();
-      this.endgameDeadline = 0;
-      this.intermissionDeadline = 0;
-      this.prevSent.clear();
-      // Reset existing players for the new round (preserve connections)
-      for (const [, ps] of this.players) {
-        ps.lander = createDefaultLander(ps.color);
-        ps.elapsedMs = 0;
-        ps.statsFlightBase = 0;
-        ps.lastSeq = -1;
-        ps.lastSeenAt = Date.now();
-      }
-    }
-
+    const wasWaiting =
+      !spectator && state.stage === 1 && !state.intermissionDeadline && state.pausedAt === null;
+    if (wasWaiting) resetRound();
     // Register the new player before building the init payload
     if (!spectator)
-      this.players.set(connection.id, {
+      state.players.set(connection.id, {
         connection,
         name,
         pilotId,
@@ -371,58 +339,34 @@ export class GameServer extends Server<Env> {
         authority: crypto.randomUUID(),
         lastSeq: -1,
         lastSeenAt: Date.now(),
-        elapsedMs: !wasWaiting ? previous?.elapsedMs ?? 0 : 0,
-        statsFlightBase: !wasWaiting ? previous?.statsFlightBase ?? 0 : 0,
+        elapsedMs: !wasWaiting ? (previous?.elapsedMs ?? 0) : 0,
+        statsFlightBase: !wasWaiting ? (previous?.statsFlightBase ?? 0) : 0,
         color,
         score: previous?.score ?? 0,
         slot,
       });
 
     if (!spectator) {
-      this.stats?.join(pilotId, name);
-      this.publishStats();
+      state.stats?.join(pilotId, name);
+      publishStats();
     }
 
     // Build current player states for init (exclude self)
-    const playersInit: Record<
-      string,
-      {
-        x: number;
-        y: number;
-        r: number;
-        vx: number;
-        vy: number;
-        vr: number;
-        t: number;
-        a: number;
-        fuel: number;
-        score: number;
-        color: RGB;
-        slot: number;
-        pilotId: string;
-        name: string;
-      }
-    > = {};
-    for (const [id, ps] of this.players) {
-      if (id === connection.id) continue;
-      playersInit[id] = {
-        x: ps.lander.x,
-        y: ps.lander.y,
-        r: ps.lander.r,
-        vx: ps.lander.vx,
-        vy: ps.lander.vy,
-        vr: ps.lander.vr,
-        t: ps.lander.t,
-        a: ps.lander.a,
-        fuel: ps.lander.fuel,
-        score: ps.score,
-        color: ps.color,
-        slot: ps.slot,
-        pilotId: ps.pilotId,
-        name: ps.name,
-      };
-    }
-
+    const playersInit = Object.fromEntries(
+      Array.from(state.players)
+        .filter(([id]) => id !== connection.id)
+        .map(([id, p]) => [
+          id,
+          {
+            ...p.lander,
+            score: p.score,
+            color: p.color,
+            slot: p.slot,
+            pilotId: p.pilotId,
+            name: p.name,
+          },
+        ]),
+    );
     // Send init with correct seed/stage (after potential round transition)
     connection.send(
       JSON.stringify({
@@ -431,40 +375,61 @@ export class GameServer extends Server<Env> {
         name,
         color,
         slot,
-        seed: this.seed,
-        roundId: this.roundId,
-        epoch: this.epoch,
-        authority: spectator ? null : this.players.get(connection.id)!.authority,
-        endgameMs: Math.max(0, this.endgameDeadline - (this.pausedAt ?? Date.now())),
-        stage: this.stage,
-        revealMs: Math.max(0, this.revealDeadline - (this.pausedAt ?? Date.now())),
+        seed: state.seed,
+        roundId: state.roundId,
+        epoch: state.epoch,
+        authority: spectator ? null : state.players.get(connection.id)!.authority,
+        endgameMs: Math.max(0, state.endgameDeadline - (state.pausedAt ?? Date.now())),
+        stage: state.stage,
+        revealMs: Math.max(0, state.revealDeadline - (state.pausedAt ?? Date.now())),
         players: playersInit,
-        camera: this.camera,
-        self: spectator ? null : { lander: this.players.get(connection.id)!.lander, score: this.players.get(connection.id)!.score, elapsedMs: this.players.get(connection.id)!.elapsedMs },
-        stats: this.stats?.snapshot() ?? null,
-        playSchedule: this.playSchedule ? { ...this.playSchedule, serverNow: Date.now() } : null,
+        camera: state.camera,
+        self: spectator
+          ? null
+          : {
+              lander: state.players.get(connection.id)!.lander,
+              score: state.players.get(connection.id)!.score,
+              elapsedMs: state.players.get(connection.id)!.elapsedMs,
+            },
+        stats: state.stats?.snapshot() ?? null,
+        playSchedule: state.playSchedule ? { ...state.playSchedule, serverNow: Date.now() } : null,
       }),
     );
 
     if (!spectator)
-      this.broadcast(
-        JSON.stringify({ type: "player_join", id: connection.id, pilotId, name, color, slot, lander: this.players.get(connection.id)!.lander }),
+      broadcast(
+        JSON.stringify({
+          type: "player_join",
+          id: connection.id,
+          pilotId,
+          name,
+          color,
+          slot,
+          lander: state.players.get(connection.id)!.lander,
+        }),
         [connection.id],
       );
 
     if (wasWaiting) {
       // Notify existing players about the new round (new player already has correct data)
-      this.broadcast(JSON.stringify({ type: "new_round", roundId: this.roundId, seed: this.seed, revealMs: TERRAIN_REVEAL_MS }), [connection.id]);
+      broadcast(
+        JSON.stringify({
+          type: "new_round",
+          roundId: state.roundId,
+          seed: state.seed,
+          revealMs: TERRAIN_REVEAL_MS,
+        }),
+        [connection.id],
+      );
     }
 
-    this.publishCamera();
+    publishCamera();
     if (!spectator) {
-      this.startTickLoop();
-      this.checkEndgame();
+      checkEndgame();
     }
   }
 
-  onMessage(connection: Connection, message: string | ArrayBuffer): void {
+  function onMessage(connection: Connection, message: string | ArrayBuffer): void {
     if (typeof message !== "string" || message.length > 4096) return;
 
     let data: ClientMessage;
@@ -475,48 +440,71 @@ export class GameServer extends Server<Env> {
     }
 
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    this.expireSession();
-    this.syncPlaySchedule();
+    expireSession();
+    syncPlaySchedule();
     if (data.type === "options") {
-      if (!this.displays.has(connection.id) || !this.stats || this.stats.state.id !== data.sessionId) return;
+      if (
+        !state.displays.has(connection.id) ||
+        !state.stats ||
+        state.stats.state.id !== data.sessionId
+      )
+        return;
       if (data.name !== undefined) {
         const name = normalizeName(data.name);
-        if (name) this.stats.state.name = name;
+        if (name) state.stats.state.name = name;
       }
-      if (data.options && typeof data.options === "object") this.stats.state.options = validateDisplayOptions(this.stats.state.options, data.options);
-      this.publishStats();
-      this.syncPlaySchedule();
+      if (data.options && typeof data.options === "object")
+        state.stats.state.options = validateDisplayOptions(state.stats.state.options, data.options);
+      publishStats();
+      syncPlaySchedule();
       return;
     }
     if (data.type === "camera") {
-      if (!this.controllers.has(connection.id) || !data.command || typeof data.command !== "object") return;
-      this.camera = updateCamera(this.camera, data.command, Array.from(this.players.values(), p => p.pilotId));
-      this.publishCamera();
+      if (
+        !state.controllers.has(connection.id) ||
+        !data.command ||
+        typeof data.command !== "object"
+      )
+        return;
+      state.camera = updateCamera(
+        state.camera,
+        data.command,
+        Array.from(state.players.values(), (p) => p.pilotId),
+      );
+      publishCamera();
       return;
     }
     if (data.type === "quit_session") {
-      if (this.displays.has(connection.id) && this.stats?.state.id === data.sessionId) {
-        this.quitSession();
+      if (state.displays.has(connection.id) && state.stats?.state.id === data.sessionId) {
+        quitSession();
       }
       return;
     }
     if (data.type === "start_session") {
-      if (!this.displays.has(connection.id)) return;
+      if (!state.displays.has(connection.id)) return;
       const name = normalizeName(data.name);
-      if (name) this.startSession(name);
+      if (name) startSession(name);
       // Return the winning session when two displays submit at once.
-      connection.send(JSON.stringify({ type: "stats", stats: this.stats?.snapshot() ?? null }));
+      connection.send(JSON.stringify({ type: "stats", stats: state.stats?.snapshot() ?? null }));
       return;
     }
-    const ps = this.players.get(connection.id);
+    const ps = state.players.get(connection.id);
     if (!ps || ps.connection !== connection || data.authority !== ps.authority) return;
     if (data.type === "suspend") {
-      this.onClose(connection);
+      onClose(connection);
       connection.close(4002, "Flight suspended");
       return;
     }
-    if (!isFlightUpdate(data) || data.roundId !== this.roundId || data.epoch !== this.epoch ||
-      this.pausedAt !== null || this.stage !== 0 || data.seq <= ps.lastSeq || data.elapsedMs < ps.elapsedMs) return;
+    if (
+      !isFlightUpdate(data) ||
+      data.roundId !== state.roundId ||
+      data.epoch !== state.epoch ||
+      state.pausedAt !== null ||
+      state.stage !== 0 ||
+      data.seq <= ps.lastSeq ||
+      data.elapsedMs < ps.elapsedMs
+    )
+      return;
 
     ps.lastSeq = data.seq;
     ps.lastSeenAt = Date.now();
@@ -527,109 +515,134 @@ export class GameServer extends Server<Env> {
         ps.lander.t = 0;
         ps.lander.vr = 0;
         ps.score += data.result.points;
-        this.stats?.outcome(ps.pilotId, data.lander.a === 1, Math.max(0, ps.elapsedMs - ps.statsFlightBase));
-        this.publishStats();
-        if (data.lander.a === 2) this.broadcast(encodeCrash(this.roundId, ps.slot, ps.lander.x, ps.lander.y, ps.color));
-        this.checkEndgame();
+        state.stats?.outcome(
+          ps.pilotId,
+          data.lander.a === 1,
+          Math.max(0, ps.elapsedMs - ps.statsFlightBase),
+        );
+        publishStats();
+        if (data.lander.a === 2)
+          broadcast(encodeCrash(state.roundId, ps.slot, ps.lander.x, ps.lander.y, ps.color));
+        checkEndgame();
       }
     }
     // Results are terminal for this pilot/round, including across reconnects.
     // Repeated reports get an ack but never award points or stats again.
-    if (ps.lander.a !== 0) connection.send(JSON.stringify({
-      type: "result_ack", roundId: this.roundId, authority: ps.authority, score: ps.score,
-    }));
+    if (ps.lander.a !== 0)
+      connection.send(
+        JSON.stringify({
+          type: "result_ack",
+          roundId: state.roundId,
+          authority: ps.authority,
+          score: ps.score,
+        }),
+      );
   }
 
-  onClose(connection: Connection): void {
-    this.displays.delete(connection.id);
-    this.controllers.delete(connection.id);
-    this.expireSession();
-    const ps = this.players.get(connection.id);
+  function onClose(connection: Connection): void {
+    state.displays.delete(connection.id);
+    state.controllers.delete(connection.id);
+    expireSession();
+    const ps = state.players.get(connection.id);
     if (!ps || ps.connection !== connection) return;
-    this.stats?.leave(ps.pilotId);
-    this.publishStats();
-    this.freeSlots.push(ps.slot);
-    this.players.delete(connection.id);
-    this.departed.set(ps.pilotId, ps);
-    if (this.camera.followPilotId === ps.pilotId) this.camera = { ...this.camera, followPilotId: null };
-    this.publishCamera();
-    this.prevSent.delete(connection.id);
-    this.broadcast(JSON.stringify({ type: "player_leave", id: connection.id }));
+    state.stats?.leave(ps.pilotId);
+    publishStats();
+    state.freeSlots.push(ps.slot);
+    state.players.delete(connection.id);
+    state.departed.set(ps.pilotId, ps);
+    if (state.camera.followPilotId === ps.pilotId)
+      state.camera = { ...state.camera, followPilotId: null };
+    publishCamera();
+    state.prevSent.delete(connection.id);
+    broadcast(JSON.stringify({ type: "player_leave", id: connection.id }));
 
-    if (this.players.size === 0) {
-      this.stage = 1;
-      this.revealDeadline = 0;
-      this.broadcast(JSON.stringify({ type: "stage", stage: 1, roundId: this.roundId }));
-      this.stopTickLoop();
-      this.endgameDeadline = 0;
-      this.intermissionDeadline = 0;
-      this.scheduleNextAlarm();
+    if (state.players.size === 0) {
+      state.stage = 1;
+      state.revealDeadline = 0;
+      broadcast(JSON.stringify({ type: "stage", stage: 1, roundId: state.roundId }));
+
+      state.endgameDeadline = 0;
+      state.intermissionDeadline = 0;
     } else {
-      this.checkEndgame();
+      checkEndgame();
     }
   }
 
-  onError(connection: Connection): void {
-    this.onClose(connection);
-    try { connection.close(1011, "Connection error"); } catch { /* Already closed. */ }
+  function onError(connection: Connection): void {
+    onClose(connection);
+    try {
+      connection.close(1011, "Connection error");
+    } catch {
+      /* Already closed. */
+    }
   }
 
   // ── Endgame / Round Logic ────────────────────────────────────
 
-  checkEndgame(): void {
-    if (this.pausedAt !== null || this.stage !== 0 || this.players.size === 0) return;
+  function checkEndgame(): void {
+    if (state.pausedAt !== null || state.stage !== 0 || state.players.size === 0) return;
 
-    const allDone = [...this.players.values()].every((ps) => ps.lander.a !== 0);
+    const allDone = [...state.players.values()].every((ps) => ps.lander.a !== 0);
 
-    if (allDone && this.endgameDeadline === 0) {
-      this.endgameDeadline = Date.now() + 6000;
-      this.broadcast(JSON.stringify({ type: "endgame_start", roundId: this.roundId }));
-    } else if (!allDone && this.endgameDeadline > 0) {
-      this.endgameDeadline = 0;
-      this.broadcast(JSON.stringify({ type: "endgame_cancel", roundId: this.roundId }));
+    if (allDone && state.endgameDeadline === 0) {
+      state.endgameDeadline = Date.now() + 6000;
+      broadcast(JSON.stringify({ type: "endgame_start", roundId: state.roundId }));
+    } else if (!allDone && state.endgameDeadline > 0) {
+      state.endgameDeadline = 0;
+      broadcast(JSON.stringify({ type: "endgame_cancel", roundId: state.roundId }));
     }
   }
 
-  enterIntermission(): void {
-    this.stage = 1;
-    this.stopTickLoop();
-    this.broadcast(JSON.stringify({ type: "stage", stage: 1, roundId: this.roundId }));
+  function enterIntermission(): void {
+    state.stage = 1;
+
+    broadcast(JSON.stringify({ type: "stage", stage: 1, roundId: state.roundId }));
 
     // Schedule new round after 4s intermission
-    this.intermissionDeadline = Date.now() + 4000;
-    this.scheduleNextAlarm();
+    state.intermissionDeadline = Date.now() + 4000;
   }
 
-  beginNewRound(): void {
-    this.seed = randomSeed();
-    this.stage = 2;
-    this.revealDeadline = Date.now() + TERRAIN_REVEAL_MS;
-    this.roundId = (this.roundId + 1) >>> 0;
-    this.departed.clear();
-    this.intermissionDeadline = 0;
-    this.endgameDeadline = 0;
-    this.prevSent.clear();
+  function resetRound() {
+    state.seed = randomSeed();
+    state.stage = 2;
+    state.revealDeadline = Date.now() + TERRAIN_REVEAL_MS;
+    state.roundId = (state.roundId + 1) >>> 0;
+    state.departed.clear();
+    state.intermissionDeadline = 0;
+    state.endgameDeadline = 0;
+    state.prevSent.clear();
 
     // Reset all connected players (preserve score across rounds)
-    for (const [, ps] of this.players) {
+    for (const [, ps] of state.players) {
       ps.lander = createDefaultLander(ps.color);
       ps.elapsedMs = 0;
       ps.statsFlightBase = 0;
       ps.lastSeq = -1;
       ps.lastSeenAt = Date.now();
     }
-
-    this.broadcast(
+  }
+  function beginNewRound() {
+    resetRound();
+    broadcast(
       JSON.stringify({
         type: "new_round",
-        roundId: this.roundId,
-        seed: this.seed,
+        roundId: state.roundId,
+        seed: state.seed,
         revealMs: TERRAIN_REVEAL_MS,
       }),
     );
-
-    if (this.players.size > 0) {
-      this.startTickLoop();
-    }
   }
+  if (saved?.name && saved.expiresAt > Date.now()) {
+    state.stats = restoreSession(saved);
+    syncPlaySchedule();
+  }
+  return Object.assign(state, {
+    onConnect,
+    onMessage,
+    onClose,
+    onError,
+    step,
+    tick,
+    beginNewRound,
+  });
 }

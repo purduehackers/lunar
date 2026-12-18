@@ -8,8 +8,8 @@ const exportsObject = {};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/session-stats.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText, { exports: exportsObject, structuredClone, require: () => optionsExports });
-const { SessionTracker } = exportsObject;
-const tracker = SessionTracker.create('session-1', 'Hack Night', 1000);
+const { createSession, restoreSession } = exportsObject;
+const tracker = createSession('session-1', 'Hack Night', 1000);
 tracker.join('a', 'Pilot A', 2000);
 tracker.join('b', 'Pilot B', 3000);
 tracker.outcome('a', true, 12000);
@@ -37,7 +37,7 @@ assert.equal(tracker.state.pilots.length, 2);
 assert.equal(tracker.state.joined, 2);
 assert.equal(a.name, 'Renamed Pilot');
 const saved = tracker.snapshot(40000);
-const restored = new SessionTracker(saved);
+const restored = restoreSession(saved);
 const b = restored.state.pilots.find(p => p.id === 'b');
 assert.equal(b.connections, 0);
 assert.equal(b.playedMs, 37000);
@@ -50,7 +50,7 @@ console.log('Session stats checks passed: outcomes, fastest landing, streak rese
 
 assert.equal(tracker.state.name, 'Hack Night');
 assert.equal(tracker.state.expiresAt, 1000 + 12 * 60 * 60 * 1000);
-const nextSession = SessionTracker.create('session-2', 'Next Night', 50000);
+const nextSession = createSession('session-2', 'Next Night', 50000);
 nextSession.join('a', 'Pilot A', 51000);
 assert.equal(nextSession.state.joined, 1);
 assert.equal(nextSession.state.landed, 0);
