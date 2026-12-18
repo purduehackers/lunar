@@ -1,14 +1,6 @@
-const ts = require('typescript');
-const fs = require('node:fs');
-const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const optionsExports = {};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/display-options.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports: optionsExports });
-const exportsObject = {};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/session-stats.ts', 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: exportsObject, structuredClone, require: () => optionsExports });
-const { createSession, restoreSession } = exportsObject;
+const { runtime } = require('./helpers/runtime.cjs');
+const { createSession, restoreSession } = runtime().load('src/lib/session-stats.ts');
 const tracker = createSession('session-1', 'Hack Night', 1000);
 tracker.join('a', 'Pilot A', 2000);
 tracker.join('b', 'Pilot B', 3000);

@@ -12,7 +12,7 @@ const prefix =
 const lease = prefix + ":owner",
   snapshot = prefix + ":snapshot",
   flight = prefix + ":flight";
-const clients = new Map<string, WebSocket>();
+const clients = new Map<string, { ws: WebSocket; timeout: NodeJS.Timeout }>();
 type Input = { id: string; join?: string; message?: string; leave?: boolean; alive?: string[] };
 type Output = {
   to?: string;
@@ -23,19 +23,15 @@ type Output = {
   reason?: string;
 };
 
-const waiting = new Map<string, NodeJS.Timeout>();
 function deliver(event: Output) {
-  for (const [id, ws] of clients) {
+  for (const [id, { ws, timeout }] of clients) {
     if (
       ws.readyState !== WebSocket.OPEN ||
       (event.to && event.to !== id) ||
       event.except?.includes(id)
     )
       continue;
-    if (event.to === id) {
-      clearTimeout(waiting.get(id));
-      waiting.delete(id);
-    }
+    if (event.to === id) clearTimeout(timeout);
     if (event.close) ws.close(event.close, event.reason);
     else if (ws.bufferedAmount > 524288) ws.terminate();
     else ws.send(event.binary ? Buffer.from(event.binary, "base64") : event.text!);
@@ -72,7 +68,7 @@ async function joinRoom() {
     db.disconnect();
     sub.disconnect();
     room = undefined;
-    for (const ws of clients.values()) ws.close(1012, "Reconnecting to game");
+    for (const { ws } of clients.values()) ws.close(1012, "Reconnecting to game");
   }
   for (const client of [db, sub]) {
     client.on("error", (e) => console.error("Redis connection", e.name));
@@ -88,7 +84,9 @@ async function joinRoom() {
       outgoing = prefix + ":out:" + owner;
     const remote = new Map<string, Connection & { last: number }>();
     function publish(channel: string, data: Input | Output) {
-      void db.publish(channel, JSON.stringify(data)).catch(stop);
+      void db.publish(channel, JSON.stringify(data)).then(count => {
+        if (!count && "join" in data) stop();
+      }).catch(stop);
     }
     function emit(event: Output) {
       if (closed || Date.now() > validUntil) return;
@@ -98,7 +96,6 @@ async function joinRoom() {
     const game = leader
       ? createGame(
           (data, except) => emit({ ...packet(data), except }),
-          () => {},
           JSON.parse((await db.get(snapshot)) || "null"),
         )
       : null;
@@ -136,14 +133,7 @@ async function joinRoom() {
     function send(input: Input) {
       if (closed || Date.now() > validUntil) return stop();
       if (game) receive(input);
-      else if (input.join !== undefined) {
-        void db
-          .publish(incoming, JSON.stringify(input))
-          .then((count) => {
-            if (!count) stop();
-          })
-          .catch(stop);
-      } else publish(incoming, input);
+      else publish(incoming, input);
     }
     sub.on("message", (_, raw) => {
       try {
@@ -209,7 +199,6 @@ sockets.on("connection", (ws, request) => {
   )
     return ws.close(1008);
   const id = crypto.randomUUID();
-  clients.set(id, ws);
   ws.on("error", () => ws.terminate());
   const pending = (room ??= joinRoom());
   let send: Awaited<typeof pending> | undefined;
@@ -218,7 +207,6 @@ sockets.on("connection", (ws, request) => {
   }, 10000);
   ws.once("close", () => {
     clearTimeout(timeout);
-    waiting.delete(id);
     clients.delete(id);
     send?.({ id, leave: true });
   });
@@ -232,6 +220,6 @@ sockets.on("connection", (ws, request) => {
       });
     })
     .catch(() => ws.close(1013));
-  waiting.set(id, timeout);
+  clients.set(id, { ws, timeout });
 });
 export default server;

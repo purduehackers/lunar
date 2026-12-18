@@ -1,9 +1,6 @@
-module.exports = createGame => (saved = new Map()) => {
+module.exports = load => saved => {
+  const { createGame } = load('src/server/server.ts');
   const messages = [];
-  const state = createGame(
-    (message, exclude) => messages.push({ message, exclude }),
-    stats => saved.set('session-stats', structuredClone(stats)),
-    saved.get('session-stats')
-  );
-  return Object.assign(state, { saved, messages });
+  const state = createGame((message, exclude) => messages.push({ message, exclude }), saved);
+  return Object.assign(state, { messages });
 };

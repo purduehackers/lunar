@@ -36,18 +36,15 @@ const MAX_DT = 0.1; // cap delta-time to prevent physics explosions
 
 // ─── Types ────────────────────────────────────────────────────
 
-interface CrashEffect {
-  x: number;
-  y: number;
-  time: number;
-  color: RGB;
-}
+type CrashEffect = Grave & { time: number };
 
 interface Grave {
   x: number;
   y: number;
   color: RGB;
 }
+
+type Pilot = { slot: number; name?: string; pilotId: string };
 
 // Network message types (JSON only — world/crash are binary)
 type ServerMessage =
@@ -68,31 +65,13 @@ type ServerMessage =
       seed: number;
       stage: number;
       revealMs: number;
-      players: Record<
-        string,
-        {
-          x: number;
-          y: number;
-          r: number;
-          vx: number;
-          vy: number;
-          vr: number;
-          t: number;
-          a: number;
-          fuel: number;
-          score: number;
-          color: RGB;
-          slot: number;
-          name?: string;
-          pilotId: string;
-        }
-      >;
+      players: Record<string, Pilot & Lander>;
     }
   | { type: "superseded" }
   | { type: "stats"; stats: SessionStats | null }
   | { type: "play_schedule"; schedule: PlaySchedule | null; epoch: number }
   | { type: "camera"; camera: CameraState }
-  | { type: "player_join"; id: string; pilotId: string; color: RGB; slot: number; name?: string; lander: Lander }
+  | (Pilot & { type: "player_join"; id: string; lander: Lander })
   | { type: "player_leave"; id: string }
   | { type: "new_round"; roundId: number; seed: number; revealMs: number }
   | { type: "stage"; roundId: number; stage: number }
@@ -337,20 +316,25 @@ export function startGame(
   let epoch = 0;
   let authority: string | null = null;
   let resultPending = false;
-  const remoteLanders = new Map<string, Lander>();
+  // Binary updates address ships by slot. Only remote ships belong here.
+  const fleet = new Map<number, {
+    id: string; name: string; pilotId: string; view: RemoteLander;
+    approaching: boolean; holdUntil: number;
+  }>();
+  function join(id: string, pilot: Pilot, lander: Lander) {
+    fleet.set(pilot.slot, {
+      id, name: pilot.name ?? "Pilot", pilotId: pilot.pilotId,
+      view: new RemoteLander(lander, performance.now()), approaching: false, holdUntil: 0,
+    });
+  }
+
   let crashes: CrashEffect[] = [];
   let graves: Grave[] = [];
   let mapLines: MapLine[] = [];
-  let mapSeed = 1;
   let gameStage = 1;
   let activeSessionId: string | null = null;
-  let myId = "";
-  let mySlot = 0;
-  const slotToId = new Map<number, string>();
-  const idToSlot = new Map<string, number>();
-  const idToColor = new Map<string, RGB>();
-  const idToName = new Map<string, string>();
-  const idToPilot = new Map<string, string>();
+  let myName = "Pilot";
+  let mySlot = -1;
   let displayCamera: CameraState = { custom: null, followPilotId: null };
   let frameCount = 0;
   let lastTime = 0;
@@ -362,7 +346,6 @@ export function startGame(
   let superseded = false;
   let animationId = 0;
   let myScore = 0;
-  let myFuel = myLander.fuel;
   let roundStartTime = 0;
   let revealStartTime = 0;
   let revealDuration = 0;
@@ -371,13 +354,10 @@ export function startGame(
 
   // Smooth camera zoom
   let smoothCamS = 0;
-  const approachIds = new Set<string>();
-  const landingHolds = new Map<string, number>();
   let displayCameras = new Map<string, { x: number; y: number; scale: number }>();
   let landings: { name: string; color: RGB; expires: number }[] = [];
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-  const remoteViews = new Map<string, RemoteLander>();
 
   // ── Input ──
   const keysDown = new Set<string>();
@@ -480,8 +460,7 @@ export function startGame(
     const now = performance.now();
     if (schedule?.phase === "paused" && pausedAt === null) {
       pausedAt = now;
-      keysDown.clear();
-      activeTouches = [];
+      clearControls();
       localFlight.freeze();
     } else if (schedule?.phase !== "paused" && pausedAt !== null) {
       const duration = now - pausedAt;
@@ -489,11 +468,37 @@ export function startGame(
       revealStartTime += duration;
       endgameStartTime += duration;
       pausedAt = null;
-      lastTime = 0;
-      for (const view of remoteViews.values()) view.receivedAt = now;
+      for (const { view } of fleet.values()) view.receivedAt = now;
     }
     lastTime = 0;
     scheduleScreen.update(schedule);
+  }
+
+  function resetRound(data: Extract<ServerMessage, { type: "init" | "new_round" }>) {
+    const now = performance.now();
+    const self = data.type === "init" ? data.self : null;
+    roundId = data.roundId;
+    gameStage = data.type === "init" ? data.stage : 2;
+    mapLines = generateTerrain(data.seed);
+    roundStartTime = revealStartTime = now;
+    revealDuration = data.revealMs;
+    stateSeq = lastTime = lastStateTime = smoothCamS = 0;
+    endgameActive = resultPending = false;
+    clearControls();
+    landings = [];
+    crashes = [];
+    graves = [];
+    displayCameras.clear();
+    localFlight = new LocalFlight(self?.lander ?? createDefaultLander(myColor), self?.elapsedMs ?? 0);
+    myLander = localFlight.render();
+    if (data.type === "init") {
+      fleet.clear();
+      for (const [id, player] of Object.entries(data.players)) join(id, player, player);
+    } else {
+      for (const [slot, ship] of fleet) {
+        join(ship.id, { ...ship, slot }, createDefaultLander(ship.view.snapshot.color));
+      }
+    }
   }
 
   socket.addEventListener("message", (e) => {
@@ -504,37 +509,18 @@ export function startGame(
         const world = decodeWorldUpdate(e.data);
         if (!connected || !world || world.roundId !== roundId) return;
         for (const p of world.players) {
-          const id = slotToId.get(p.slot);
-          if (!id || id === myId) continue; // Never replace our own live simulation with an echo.
-          const color = idToColor.get(id) ?? myColor;
-          const t = unpackThrust(p.flags);
+          const ship = fleet.get(p.slot);
+          if (!ship || p.slot === mySlot) continue;
+          const { view, name } = ship;
+          const color = view.snapshot.color;
+          const now = performance.now();
           const a = unpackState(p.flags);
-          const snap: Lander = {
-            x: p.x,
-            y: p.y,
-            r: p.r,
-            vx: p.vx,
-            vy: p.vy,
-            vr: p.vr,
-            t,
-            a,
-            fuel: p.fuel,
-            color,
-          };
-          const previous = remoteViews.get(id)?.snapshot;
-          if (a === 1 && previous?.a === 0) {
-            landings.push({
-              name: idToName.get(id) ?? "Pilot",
-              color,
-              expires: performance.now() + 5000,
-            });
+          if (a === 1 && view.snapshot.a === 0) {
+            landings.push({ name, color, expires: now + 5000 });
             landings = landings.slice(-3);
-            if (approachIds.has(id)) landingHolds.set(id, performance.now() + 3000);
+            if (ship.approaching) ship.holdUntil = now + 3000;
           }
-          const view = remoteViews.get(id);
-          if (view) view.receive(snap, performance.now());
-          else remoteViews.set(id, new RemoteLander(snap, performance.now()));
-          if (!view || a !== 0) remoteLanders.set(id, { ...snap });
+          view.receive({ ...p, color, a, t: unpackThrust(p.flags) }, now);
         }
       } else if (msgType === MSG_CRASH) {
         const c = decodeCrash(e.data);
@@ -578,130 +564,36 @@ export function startGame(
         socket.close();
         break;
       case "stats":
-        activeSessionId = data.stats?.id ?? null;
-        statsScreen?.update(data.stats);
-        displaySettings?.update(data.stats);
-        break;
       case "init":
-        if (superseded) return;
-        connected = true;
-        roundId = data.roundId;
-        epoch = data.epoch;
-        authority = data.authority;
-        stateSeq = 0;
-        lastTime = 0;
-        lastStateTime = 0;
-        resultPending = false;
-        clearControls();
-        crashes = [];
-        graves = [];
-        displayCamera = data.camera;
-        idToPilot.clear();
+        if (data.type === "init") {
+          if (superseded) return;
+          connected = true;
+          epoch = data.epoch;
+          authority = data.authority;
+          displayCamera = data.camera;
+          myName = data.name ?? (normalizeName(options.name) || "Pilot");
+          myColor = data.color;
+          mySlot = data.slot;
+          myScore = data.self?.score ?? 0;
+          resetRound(data);
+          endgameActive = data.endgameMs > 0;
+          endgameStartTime = performance.now() - (6000 - data.endgameMs);
+          pausedAt = null;
+          updatePlaySchedule(data.playSchedule ?? null);
+          if (document.hidden && !display) suspendFlight();
+        }
         activeSessionId = data.stats?.id ?? null;
         statsScreen?.update(data.stats);
         displaySettings?.update(data.stats);
-        landings = [];
-        approachIds.clear();
-        landingHolds.clear();
-        displayCameras.clear();
-        smoothCamS = 0;
-        endgameActive = data.endgameMs > 0;
-        endgameStartTime = performance.now() - (6000 - data.endgameMs);
-        myId = data.id;
-        myColor = data.color;
-        mySlot = data.slot;
-        localFlight = new LocalFlight(data.self?.lander ?? createDefaultLander(myColor), data.self?.elapsedMs ?? 0);
-        myLander = localFlight.render();
-        mapSeed = data.seed;
-        gameStage = data.stage;
-        revealStartTime = performance.now();
-        revealDuration = data.revealMs;
-        mapLines = generateTerrain(mapSeed);
-        myScore = data.self?.score ?? 0;
-        myFuel = myLander.fuel;
-        roundStartTime = performance.now();
-        remoteLanders.clear();
-        remoteViews.clear();
-        slotToId.clear();
-        idToSlot.clear();
-        idToColor.clear();
-        idToName.clear();
-        if (!display) {
-          slotToId.set(mySlot, myId);
-          idToSlot.set(myId, mySlot);
-          idToColor.set(myId, myColor);
-          idToName.set(myId, data.name ?? (normalizeName(options.name) || "Pilot"));
-        }
-        for (const [id, player] of Object.entries(data.players)) {
-          const { x, y, r, vx, vy, vr, t, a, fuel, color, slot } = player;
-          const snap: Lander = { x, y, r, vx, vy, vr, t, a, fuel, color };
-          remoteLanders.set(id, snap);
-          remoteViews.set(id, new RemoteLander(snap, performance.now()));
-          slotToId.set(slot, id);
-          idToSlot.set(id, slot);
-          idToColor.set(id, color);
-          idToPilot.set(id, player.pilotId);
-          idToName.set(id, player.name ?? "Pilot");
-        }
-        pausedAt = null;
-        updatePlaySchedule(data.playSchedule ?? null);
-        if (document.hidden && !display) suspendFlight();
         break;
-
       case "player_join":
-        idToPilot.set(data.id, data.pilotId);
-        remoteLanders.set(data.id, { ...data.lander });
-        remoteViews.set(data.id, new RemoteLander(data.lander, performance.now()));
-        slotToId.set(data.slot, data.id);
-        idToSlot.set(data.id, data.slot);
-        idToColor.set(data.id, data.color);
-        idToName.set(data.id, data.name ?? "Pilot");
+        join(data.id, data, data.lander);
         break;
-
-      case "player_leave": {
-        remoteLanders.delete(data.id);
-        remoteViews.delete(data.id);
-        const leftSlot = idToSlot.get(data.id);
-        if (leftSlot !== undefined) slotToId.delete(leftSlot);
-        idToSlot.delete(data.id);
-        idToColor.delete(data.id);
-        idToName.delete(data.id);
-        idToPilot.delete(data.id);
+      case "player_leave":
+        for (const [slot, ship] of fleet) if (ship.id === data.id) fleet.delete(slot);
         break;
-      }
-
       case "new_round":
-        roundId = data.roundId;
-        stateSeq = 0;
-        resultPending = false;
-        lastTime = 0;
-        clearControls();
-        landings = [];
-        approachIds.clear();
-        landingHolds.clear();
-        displayCameras.clear();
-        mapSeed = data.seed;
-        mapLines = generateTerrain(mapSeed);
-        gameStage = 2;
-        revealStartTime = performance.now();
-        revealDuration = data.revealMs;
-        localFlight = new LocalFlight(createDefaultLander(myColor));
-        myLander = localFlight.render();
-        myFuel = myLander.fuel;
-        roundStartTime = performance.now();
-        remoteLanders.clear();
-        remoteViews.clear();
-        for (const [id, color] of idToColor) {
-          if (id === myId) continue;
-          const lander = createDefaultLander(color);
-          remoteLanders.set(id, lander);
-          remoteViews.set(id, new RemoteLander(lander, performance.now()));
-        }
-        crashes = [];
-        graves = [];
-        endgameActive = false;
-        smoothCamS = 0;
-        lastStateTime = 0;
+        resetRound(data);
         break;
 
       case "stage":
@@ -710,7 +602,7 @@ export function startGame(
         localFlight.freeze();
         if (data.stage === 0) {
           roundStartTime = performance.now();
-          for (const view of remoteViews.values()) view.receivedAt = performance.now();
+          for (const { view } of fleet.values()) view.receivedAt = performance.now();
         }
         gameStage = data.stage;
         break;
@@ -824,12 +716,11 @@ export function startGame(
       } else {
         const result = localFlight.advance(frameMs, { thrust, rotation, seq: 0 }, mapLines);
         myLander = localFlight.render();
-        myFuel = myLander.fuel;
         if (result) {
           resultPending = true;
           myScore += result.points;
           if (myLander.a === 1) {
-            landings.push({ name: idToName.get(myId) ?? "Pilot", color: myColor, expires: time + 5000 });
+            landings.push({ name: myName, color: myColor, expires: time + 5000 });
             landings = landings.slice(-3);
           } else {
             crashes.push({ x: myLander.x, y: myLander.y, time: 0, color: myColor });
@@ -843,7 +734,7 @@ export function startGame(
       }
     }
     if (gameStage === 0 && connected) {
-      for (const [id, view] of remoteViews) remoteLanders.set(id, view.sample(time, rawDt * 1000));
+      for (const { view } of fleet.values()) view.sample(time, rawDt * 1000);
     }
 
     // ── Render ──
@@ -888,67 +779,55 @@ export function startGame(
         ctx.save();
         ctx.translate(offset, 0);
         for (const grave of graves) drawGrave(ctx, grave, drawScale);
-        for (const [id, lander] of remoteLanders) {
+        for (const { view, name } of fleet.values()) {
+          const lander = view.rendered;
           if (lander.a === 2) continue;
           drawShip(ctx, lander, drawScale, frameCount);
-          drawName(lander, idToName.get(id) ?? "Pilot", camS);
+          drawName(lander, name, camS);
         }
         for (const crash of crashes) drawCrashEffect(ctx, crash, drawScale);
         ctx.restore();
       }
       if (!display && myLander.a !== 2) {
         drawShip(ctx, myLander, drawScale, frameCount);
-        drawName(myLander, idToName.get(myId) ?? "Pilot", camS);
+        drawName(myLander, myName, camS);
       }
     }
 
     if (display) {
       // Fit the entire terrain and every ship, including ships above the starting altitude.
       const terrainTop = Math.max(1200, ...mapLines.map((line) => Math.max(line[1], line[3])));
-      const worldTop = Math.max(
-        terrainTop,
-        ...Array.from(remoteLanders.values(), (lander) => lander.y + 60),
-      );
-      const worldBottom = Math.min(
-        0,
-        ...Array.from(remoteLanders.values(), (lander) => lander.y - 60),
-      );
+      let worldTop = terrainTop;
+      let worldBottom = 0;
+      const ships = [];
+      let followed;
+      for (const [slot, ship] of fleet) {
+        const lander = ship.view.rendered;
+        worldTop = Math.max(worldTop, lander.y + 60);
+        worldBottom = Math.min(worldBottom, lander.y - 60);
+        const altitude = lander.y - getTerrainHeightAt(lander.x, mapLines);
+        ship.approaching = gameStage === 0 && lander.a === 0 && lander.vy <= 0 &&
+          altitude >= 0 && altitude < (ship.approaching ? 320 : 250);
+        const holding = gameStage === 0 && lander.a === 1 && time < ship.holdUntil;
+        const target = { id: ship.id, name: ship.name, slot, lander };
+        if (ship.approaching || holding) ships.push(target);
+        if (ship.pilotId === displayCamera.followPilotId) followed = target;
+      }
       const padding = 40;
       const fleetScale = Math.max(
         0.01,
         Math.min((w - padding * 2) / MAP_WIDTH, (h - padding * 2) / (worldTop - worldBottom)),
       );
-      const ships = [];
-      for (const [id, lander] of remoteLanders) {
-        const altitude = lander.y - getTerrainHeightAt(lander.x, mapLines);
-        const approaching =
-          gameStage === 0 &&
-          lander.a === 0 &&
-          lander.vy <= 0 &&
-          altitude >= 0 &&
-          altitude < (approachIds.has(id) ? 320 : 250);
-        const holding = gameStage === 0 && lander.a === 1 && time < (landingHolds.get(id) ?? 0);
-        if (approaching || holding) ships.push({ id, lander });
-        if (approaching) approachIds.add(id);
-        else approachIds.delete(id);
-        if (!holding) landingHolds.delete(id);
-      }
-      for (const id of approachIds) {
-        if (!remoteLanders.has(id)) approachIds.delete(id);
-      }
-      // Stable player order keeps each approach in the same panel across updates.
-      ships.sort((a, b) => (idToSlot.get(a.id) ?? 0) - (idToSlot.get(b.id) ?? 0));
-      const followed = Array.from(remoteLanders, ([id, lander]) => ({ id, lander }))
-        .find(ship => idToPilot.get(ship.id) === displayCamera.followPilotId);
+      ships.sort((a, b) => a.slot - b.slot);
       const groups = cameraGroups(ships, followed, mapLines, w, h);
       const viewports = displayViewports(Math.max(1, groups.length), w, h);
       const nextCameras = new Map<string, { x: number; y: number; scale: number }>();
       for (let i = 0; i < viewports.length; i++) {
         const viewport = viewports[i];
         const group = groups[i];
-        const highFollow = followed && followed.lander.y - getTerrainHeightAt(followed.lander.x, mapLines) > 250;
+        const highFollow = followed && followed.lander.y - getTerrainHeightAt(followed.lander.x, mapLines) > 250 ? followed.lander : null;
         const bounds = group
-          ? highFollow ? { x: followed.lander.x, y: followed.lander.y, width: 400, height: 300 } : approachBounds(group, mapLines)
+          ? highFollow ? { x: highFollow.x, y: highFollow.y, width: 400, height: 300 } : approachBounds(group, mapLines)
           : {
               x: displayCamera.custom?.x ?? MAP_WIDTH / 2,
               y: displayCamera.custom?.y ?? (worldTop + worldBottom) / 2,
@@ -995,8 +874,8 @@ export function startGame(
           ctx.textAlign = "center";
           ctx.font = `${isMobile ? 14 : 20}px 'PixelHackers', monospace`;
           for (let j = 0; j < group.length; j++) {
-            const { id, lander } = group[j];
-            const label = `${idToName.get(id) ?? "Pilot"} ${followed ? "FOLLOWING" : lander.a === 1 ? "LANDED" : "APPROACHING"}`;
+            const { name, lander } = group[j];
+            const label = `${name} ${followed ? "FOLLOWING" : lander.a === 1 ? "LANDED" : "APPROACHING"}`;
             const labelY = viewport.y + 28 + j * 26;
             ctx.fillStyle = "rgba(0, 0, 0, 0.85)";
             ctx.fillRect(viewport.x, labelY - 24, viewport.width, 26);
@@ -1078,7 +957,7 @@ export function startGame(
       const elapsed = (performance.now() - roundStartTime) / 1000;
       const mins = String(Math.floor(elapsed / 60)).padStart(2, "0");
       const secs = String(Math.floor(elapsed % 60)).padStart(2, "0");
-      const fuelStr = String(Math.floor(myFuel));
+      const fuelStr = String(Math.floor(myLander.fuel));
 
       ctx.fillText(`SCORE    ${scoreStr}`, hudPad, hudLine);
       ctx.fillText(`TIME     ${mins} ${secs}`, hudPad, hudLine * 2);

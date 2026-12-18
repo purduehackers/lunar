@@ -1,13 +1,6 @@
-const ts = require('typescript'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), assert = require('node:assert/strict');
-const modules = new Map();
-function load(file) {
-  file = path.resolve(file);
-  if (modules.has(file)) return modules.get(file);
-  const exports = {};
-  modules.set(file, exports);
-  vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports, require: name => load(path.resolve(path.dirname(file), name.replace(/\.js$/, '') + '.ts')) });
-  return exports;
-}
+const assert = require('node:assert/strict');
+const { runtime } = require('./helpers/runtime.cjs');
+const { load } = runtime();
 const { updateCamera } = load('src/lib/camera.ts');
 const { cameraGroups } = load('src/lib/display.ts');
 const { createDefaultLander, MAP_WIDTH } = load('src/lib/simulation.ts');

@@ -1,7 +1,6 @@
-const ts = require('typescript'), fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
-const exported = {};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/display-options.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports: exported });
-const { defaultDisplayOptions, validateDisplayOptions, rankPilots, leaderboardValue } = exported;
+const assert = require('node:assert/strict');
+const { runtime } = require('./helpers/runtime.cjs');
+const { defaultDisplayOptions, validateDisplayOptions, rankPilots, leaderboardValue } = runtime().load('src/lib/display-options.ts');
 const base = defaultDisplayOptions();
 assert.equal(base.leaderboardStat, 'landed');
 const a = { id: 'a', name: 'Alpha', landed: 3, crashed: 1, bestStreak: 2, streak: 1, fastestMs: 11000, playedMs: 10000, activeSince: 1000, connections: 1 };

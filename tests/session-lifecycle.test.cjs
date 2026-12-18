@@ -1,37 +1,15 @@
-const ts = require('typescript');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
 const assert = require('node:assert/strict');
+const { runtime } = require('./helpers/runtime.cjs');
 const { randomUUID } = require('node:crypto');
 let now = 1000;
 class Clock extends Date { static now() { return now; } }
-const modules = new Map();
-function load(file) {
-  file = path.resolve(file);
-  if (modules.has(file)) return modules.get(file);
-  const exports = {};
-  modules.set(file, exports);
-  vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText, {
-    exports,
-    require: name => load(path.resolve(path.dirname(file), name.replace(/\.js$/, '') + '.ts')),
-    Date: Clock, URL, crypto: { randomUUID }, structuredClone, ArrayBuffer, DataView, Uint8Array,
-  });
-  return exports;
-}
+const { load, connect: open } = runtime({ Date: Clock });
 (async () => {
-  const { createGame } = load('src/server/server.ts');
-const game = require('./helpers/game.cjs')(createGame);
+  const game = require('./helpers/game.cjs')(load);
   const server = game();
 
   assert.equal(server.stats, null);
-  function connect(id, query) {
-    const connection = { id, sent: [], send(message) { this.sent.push(JSON.parse(message)); }, close(code, reason) { this.closed = { code, reason }; } };
-    server.onConnect(connection, new URLSearchParams(query));
-    return connection;
-  }
+  const connect = (id, query) => open(server, id, query);
   const pilotId = randomUUID();
   const player = connect('player', `name=Pilot&pilotId=${pilotId}`);
   server.onMessage(player, JSON.stringify({ type: 'start_session', name: 'Unauthorized' }));
@@ -71,7 +49,7 @@ const game = require('./helpers/game.cjs')(createGame);
   server.onClose(returning);
   server.onClose(different);
 
-  const restored = game(server.saved);
+  const restored = game(server.stats.snapshot());
 
   assert.equal(restored.stats.state.id, firstId);
   assert.equal(restored.stats.state.options.showQr, false, 'Display settings survive restart');
@@ -79,7 +57,6 @@ const game = require('./helpers/game.cjs')(createGame);
   now = expiry;
   await server.step();
   assert.equal(server.stats, null, 'Idle session expires automatically');
-  assert.equal(server.saved.get('session-stats'), null);
   assert.ok(server.messages.some(m => typeof m.message === 'string' && JSON.parse(m.message).type === 'stats' && JSON.parse(m.message).stats === null));
   server.onMessage(display, JSON.stringify({ type: 'start_session', name: 'Next Night' }));
   assert.notEqual(server.stats.state.id, firstId);
@@ -96,7 +73,6 @@ const game = require('./helpers/game.cjs')(createGame);
   const ship = server.players.get('next-player').lander;
   server.onMessage(display, JSON.stringify({ type: 'quit_session', sessionId: activeId }));
   assert.equal(server.stats, null, 'Display quits the session');
-  assert.equal(server.saved.get('session-stats'), null);
   assert.equal(server.players.get('next-player').lander, ship, 'Quitting does not reset the ship');
   server.stage = 0;
   const activeShip = server.players.get('next-player');
@@ -125,8 +101,8 @@ const game = require('./helpers/game.cjs')(createGame);
   assert.equal(server.stats.state.joined, 1);
   assert.equal(server.stats.state.pilots[0].connections, 1);
   server.onClose(nextPlayer);
-  server.onError(nextPlayer);
-  assert.equal(server.players.size, 1, 'Delayed old close/error cannot remove the replacement');
+  server.onClose(nextPlayer);
+  assert.equal(server.players.size, 1, 'Repeated old close callbacks cannot remove the replacement');
   server.onMessage(display, JSON.stringify({ type: 'quit_session', sessionId: server.stats.state.id }));
   server.onMessage(display, JSON.stringify({ type: 'start_session', name: 'Reconnect Session' }));
   assert.equal(server.players.size, 1, 'New stats sessions do not create ships');
@@ -135,8 +111,8 @@ const game = require('./helpers/game.cjs')(createGame);
   assert.equal(server.players.size, 1, 'Reconnect with the same connection ID also replaces the old socket');
   server.onClose(replacement);
   assert.equal(server.players.size, 1, 'Old callback with the same ID cannot remove the new socket');
-  server.onError(sameSocketId);
-  assert.equal(server.players.size, 0, 'Socket errors clean up the active ship');
+  server.onClose(sameSocketId);
+  assert.equal(server.players.size, 0, 'Closing the active socket removes its ship');
   assert.equal(server.stats.state.pilots[0].connections, 0);
   assert.equal(server.freeSlots.filter(slot => slot === oldSlot).length, 1);
   const cameraPilot = connect('camera-pilot', `name=Pilot&pilotId=${pilotId}`);
@@ -167,7 +143,7 @@ const game = require('./helpers/game.cjs')(createGame);
   command(controller, { action: 'reset' });
   assert.equal(server.camera.custom, null);
   console.log('Camera controller checks passed: authorization, no extra ships, shared controls, follow through reconnect/rounds, saved viewport, disconnect, reset.');
-  console.log('Duplicate ship checks passed: takeover, stopped retries, slot reuse, preserved flight, late callbacks, same socket ID, error cleanup.');
+  console.log('Duplicate ship checks passed: takeover, stopped retries, slot reuse, preserved flight, late callbacks, same socket ID, close cleanup.');
   console.log('Quit and standalone play checks passed.');
   console.log('Session lifecycle checks passed: display-only creation, naming, shared session, unique UUIDs, persistence, fixed expiry, idle expiry, fresh totals.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

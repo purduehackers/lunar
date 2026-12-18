@@ -8,11 +8,9 @@ import { type RGB, type Lander, createDefaultLander } from "../lib/simulation.js
 import { isFlightUpdate, reportedLander, type FlightUpdate } from "../lib/flight-protocol.js";
 import {
   type BinaryPlayerEntry,
-  type PlayerSnapshot,
   encodeWorldUpdate,
   encodeCrash,
   packFlags,
-  hasStateChanged,
 } from "../lib/protocol.js";
 
 import { updateCamera, type CameraState, type CameraCommand } from "../lib/camera.js";
@@ -43,10 +41,10 @@ type ClientMessage =
 interface PlayerState {
   connection: Connection;
   pilotId: string;
-  joinedAt: number;
   name: string;
   lander: Lander;
   authority: string;
+  changed: boolean;
   lastSeq: number;
   lastSeenAt: number;
   elapsedMs: number;
@@ -56,9 +54,14 @@ interface PlayerState {
   slot: number;
 }
 
+type SavedFlight = Pick<PlayerState, "pilotId" | "lander" | "elapsedMs" | "statsFlightBase" | "color" | "score">;
+
+function saveFlight({ pilotId, lander, elapsedMs, statsFlightBase, color, score }: SavedFlight) {
+  return { pilotId, lander, elapsedMs, statsFlightBase, color, score };
+}
+
 export function createGame(
   broadcast: (data: string | ArrayBuffer, exclude?: string[]) => void,
-  save: (stats: SessionStats | null) => void,
   saved?: SessionStats | null,
 ) {
   const state = {
@@ -67,7 +70,6 @@ export function createGame(
     controllers: new Set<string>(),
     camera: { custom: null, followPilotId: null } as CameraState,
     lastStatsSent: 0,
-    roundStartedAt: 0,
     playSchedule: null as PlaySchedule | null,
     scheduleKey: "",
     pausedAt: null as number | null,
@@ -80,8 +82,7 @@ export function createGame(
     freeSlots: [] as number[],
     players: new Map<string, PlayerState>(),
     // Keep accepted flights for reconnects until the round ends.
-    departed: new Map<string, PlayerState>(),
-    prevSent: new Map<string, PlayerSnapshot>(),
+    departed: new Map<string, SavedFlight>(),
     revealDeadline: 0,
     endgameDeadline: 0,
     intermissionDeadline: 0,
@@ -116,7 +117,6 @@ export function createGame(
   function publishStats(): void {
     const stats = state.stats?.snapshot() ?? null;
     broadcast(JSON.stringify({ type: "stats", stats }));
-    save(stats);
     state.lastStatsSent = Date.now();
   }
 
@@ -144,23 +144,14 @@ export function createGame(
       state.epoch++;
       state.pausedAt = now;
       for (const player of state.players.values()) {
+        player.changed = true;
         player.lander.t = 0;
         player.lander.vr = 0;
       }
-      state.prevSent.clear();
     } else if (next?.phase !== "paused" && state.pausedAt !== null) {
       state.epoch++;
       const duration = now - state.pausedAt;
-      for (const player of state.players.values()) {
-        player.joinedAt += now - Math.max(state.pausedAt, player.joinedAt);
-        player.lastSeenAt = now;
-      }
-      // Landing records and all round deadlines exclude time spent paused.
-      if (state.roundStartedAt > 0) {
-        const startedAt = session?.startedAt ?? 0;
-        state.roundStartedAt =
-          Math.max(state.roundStartedAt, startedAt) + now - Math.max(state.pausedAt, startedAt);
-      }
+      for (const player of state.players.values()) player.lastSeenAt = now;
       if (state.revealDeadline > 0) state.revealDeadline += duration;
       if (state.endgameDeadline > 0) state.endgameDeadline += duration;
       if (state.intermissionDeadline > 0) state.intermissionDeadline += duration;
@@ -196,7 +187,6 @@ export function createGame(
     if (state.stage === 2) {
       if (Date.now() >= state.revealDeadline) {
         state.stage = 0;
-        state.roundStartedAt = Date.now();
         state.revealDeadline = 0;
         for (const player of state.players.values()) player.lastSeenAt = Date.now();
         broadcast(JSON.stringify({ type: "stage", stage: 0, roundId: state.roundId }));
@@ -231,38 +221,13 @@ export function createGame(
       }
     }
 
-    // Broadcast world snapshot (binary, delta-compressed)
+    // Several reports may arrive in one tick. Send only the latest for each ship.
     const entries: BinaryPlayerEntry[] = [];
-    for (const [id, ps] of state.players) {
-      const curr: PlayerSnapshot = {
-        x: ps.lander.x,
-        y: ps.lander.y,
-        r: ps.lander.r,
-        vx: ps.lander.vx,
-        vy: ps.lander.vy,
-        vr: ps.lander.vr,
-        t: ps.lander.t,
-        a: ps.lander.a,
-        fuel: Math.floor(ps.lander.fuel),
-        score: ps.score,
-      };
-
-      const prev = state.prevSent.get(id);
-      if (prev && !hasStateChanged(prev, curr)) continue;
-
-      state.prevSent.set(id, curr);
-      entries.push({
-        slot: ps.slot,
-        flags: packFlags(ps.lander.t, ps.lander.a),
-        x: ps.lander.x,
-        y: ps.lander.y,
-        r: ps.lander.r,
-        vx: ps.lander.vx,
-        vy: ps.lander.vy,
-        vr: ps.lander.vr,
-        fuel: Math.floor(ps.lander.fuel),
-        score: ps.score,
-      });
+    for (const player of state.players.values()) {
+      if (!player.changed) continue;
+      const { lander, slot, score } = player;
+      entries.push({ ...lander, slot, score, flags: packFlags(lander.t, lander.a) });
+      player.changed = false;
     }
 
     if (entries.length > 0) {
@@ -291,17 +256,15 @@ export function createGame(
     // A browser UUID owns one active ship. Transfer it before closing its old socket,
     // so delayed close/error callbacks cannot delete the replacement connection.
     let transferredSlot: number | undefined;
-    let previous: PlayerState | undefined = spectator ? undefined : state.departed.get(pilotId);
+    let previous: SavedFlight | undefined = spectator ? undefined : state.departed.get(pilotId);
     if (!spectator) state.departed.delete(pilotId);
     if (!spectator) {
       for (const [id, player] of state.players) {
         if (player.pilotId !== pilotId && id !== connection.id) continue;
-        if (previous && state.players.has(previous.connection.id) && previous.slot !== player.slot)
-          state.freeSlots.push(previous.slot);
+        if (transferredSlot !== undefined) state.freeSlots.push(transferredSlot);
         previous = player;
         transferredSlot = player.slot;
         state.players.delete(id);
-        state.prevSent.delete(id);
         state.stats?.leave(player.pilotId);
         broadcast(JSON.stringify({ type: "player_leave", id }));
         if (player.connection !== connection) {
@@ -328,46 +291,35 @@ export function createGame(
     const wasWaiting =
       !spectator && state.stage === 1 && !state.intermissionDeadline && state.pausedAt === null;
     if (wasWaiting) resetRound();
+    const resumed = wasWaiting ? undefined : previous;
     // Register the new player before building the init payload
-    if (!spectator)
-      state.players.set(connection.id, {
+    let self: PlayerState | undefined;
+    if (!spectator) {
+      self = {
         connection,
         name,
         pilotId,
-        joinedAt: previous?.joinedAt ?? Date.now(),
-        lander: !wasWaiting && previous ? previous.lander : createDefaultLander(color),
+        lander: resumed?.lander ?? createDefaultLander(color),
         authority: crypto.randomUUID(),
+        changed: true,
         lastSeq: -1,
         lastSeenAt: Date.now(),
-        elapsedMs: !wasWaiting ? (previous?.elapsedMs ?? 0) : 0,
-        statsFlightBase: !wasWaiting ? (previous?.statsFlightBase ?? 0) : 0,
+        elapsedMs: resumed?.elapsedMs ?? 0,
+        statsFlightBase: resumed?.statsFlightBase ?? 0,
         color,
         score: previous?.score ?? 0,
         slot,
-      });
-
-    if (!spectator) {
+      };
+      state.players.set(connection.id, self);
       state.stats?.join(pilotId, name);
       publishStats();
     }
 
-    // Build current player states for init (exclude self)
     const playersInit = Object.fromEntries(
       Array.from(state.players)
-        .filter(([id]) => id !== connection.id)
-        .map(([id, p]) => [
-          id,
-          {
-            ...p.lander,
-            score: p.score,
-            color: p.color,
-            slot: p.slot,
-            pilotId: p.pilotId,
-            name: p.name,
-          },
-        ]),
+        .filter(([, player]) => player !== self)
+        .map(([id, {lander, score, slot, pilotId, name}]) => [id, { ...lander, score, slot, pilotId, name }]),
     );
-    // Send init with correct seed/stage (after potential round transition)
     connection.send(
       JSON.stringify({
         type: "init",
@@ -378,55 +330,25 @@ export function createGame(
         seed: state.seed,
         roundId: state.roundId,
         epoch: state.epoch,
-        authority: spectator ? null : state.players.get(connection.id)!.authority,
+        authority: self?.authority ?? null,
         endgameMs: Math.max(0, state.endgameDeadline - (state.pausedAt ?? Date.now())),
         stage: state.stage,
         revealMs: Math.max(0, state.revealDeadline - (state.pausedAt ?? Date.now())),
         players: playersInit,
         camera: state.camera,
-        self: spectator
-          ? null
-          : {
-              lander: state.players.get(connection.id)!.lander,
-              score: state.players.get(connection.id)!.score,
-              elapsedMs: state.players.get(connection.id)!.elapsedMs,
-            },
+        self: self ? { lander: self.lander, score: self.score, elapsedMs: self.elapsedMs } : null,
         stats: state.stats?.snapshot() ?? null,
         playSchedule: state.playSchedule ? { ...state.playSchedule, serverNow: Date.now() } : null,
       }),
     );
 
-    if (!spectator)
-      broadcast(
-        JSON.stringify({
-          type: "player_join",
-          id: connection.id,
-          pilotId,
-          name,
-          color,
-          slot,
-          lander: state.players.get(connection.id)!.lander,
-        }),
-        [connection.id],
-      );
-
-    if (wasWaiting) {
-      // Notify existing players about the new round (new player already has correct data)
-      broadcast(
-        JSON.stringify({
-          type: "new_round",
-          roundId: state.roundId,
-          seed: state.seed,
-          revealMs: TERRAIN_REVEAL_MS,
-        }),
-        [connection.id],
-      );
-    }
-
-    publishCamera();
-    if (!spectator) {
+    if (self) {
+      const joined = { type: "player_join", id: connection.id, pilotId, name, color, slot, lander: self.lander };
+      broadcast(JSON.stringify(joined), [connection.id]);
+      if (wasWaiting) announceRound([connection.id]);
       checkEndgame();
     }
+    publishCamera();
   }
 
   function onMessage(connection: Connection, message: string | ArrayBuffer): void {
@@ -509,6 +431,7 @@ export function createGame(
     ps.lastSeq = data.seq;
     ps.lastSeenAt = Date.now();
     if (ps.lander.a === 0) {
+      ps.changed = true;
       Object.assign(ps.lander, reportedLander({ ...data.lander, color: ps.color }));
       ps.elapsedMs = data.elapsedMs;
       if (data.result) {
@@ -549,11 +472,10 @@ export function createGame(
     publishStats();
     state.freeSlots.push(ps.slot);
     state.players.delete(connection.id);
-    state.departed.set(ps.pilotId, ps);
+    state.departed.set(ps.pilotId, saveFlight(ps));
     if (state.camera.followPilotId === ps.pilotId)
       state.camera = { ...state.camera, followPilotId: null };
     publishCamera();
-    state.prevSent.delete(connection.id);
     broadcast(JSON.stringify({ type: "player_leave", id: connection.id }));
 
     if (state.players.size === 0) {
@@ -565,15 +487,6 @@ export function createGame(
       state.intermissionDeadline = 0;
     } else {
       checkEndgame();
-    }
-  }
-
-  function onError(connection: Connection): void {
-    onClose(connection);
-    try {
-      connection.close(1011, "Connection error");
-    } catch {
-      /* Already closed. */
     }
   }
 
@@ -610,28 +523,27 @@ export function createGame(
     state.departed.clear();
     state.intermissionDeadline = 0;
     state.endgameDeadline = 0;
-    state.prevSent.clear();
 
     // Reset all connected players (preserve score across rounds)
     for (const [, ps] of state.players) {
       ps.lander = createDefaultLander(ps.color);
       ps.elapsedMs = 0;
       ps.statsFlightBase = 0;
+      ps.changed = true;
       ps.lastSeq = -1;
       ps.lastSeenAt = Date.now();
     }
   }
+  function announceRound(except?: string[]) {
+    const next = { type: "new_round", roundId: state.roundId, seed: state.seed, revealMs: TERRAIN_REVEAL_MS };
+    broadcast(JSON.stringify(next), except);
+  }
+
   function beginNewRound() {
     resetRound();
-    broadcast(
-      JSON.stringify({
-        type: "new_round",
-        roundId: state.roundId,
-        seed: state.seed,
-        revealMs: TERRAIN_REVEAL_MS,
-      }),
-    );
+    announceRound();
   }
+
   if (saved?.name && saved.expiresAt > Date.now()) {
     state.stats = restoreSession(saved);
     syncPlaySchedule();
@@ -639,46 +551,16 @@ export function createGame(
   // Only plain data crosses a function handoff. Rejoining pilots get fresh
   // socket IDs, slots and authority tokens before sending flight updates.
   function checkpoint() {
-    const {
-      seed,
-      roundId,
-      stage,
-      epoch,
-      roundStartedAt,
-      revealDeadline,
-      endgameDeadline,
-      intermissionDeadline,
-      camera,
-      colorIndex,
-      pausedAt,
-    } = state;
-    const flights = [...state.departed.values(), ...state.players.values()].map(
-      ({ connection, authority, ...flight }) => flight,
-    );
-    return {
-      seed,
-      roundId,
-      stage,
-      epoch,
-      roundStartedAt,
-      revealDeadline,
-      endgameDeadline,
-      intermissionDeadline,
-      camera,
-      colorIndex,
-      pausedAt,
-      flights,
-    };
+    const { seed, roundId, stage, epoch, camera, colorIndex, pausedAt,
+      revealDeadline, endgameDeadline, intermissionDeadline } = state;
+    const flights = [...state.departed.values(), ...Array.from(state.players.values(), saveFlight)];
+    return { seed, roundId, stage, epoch, camera, colorIndex, pausedAt,
+      revealDeadline, endgameDeadline, intermissionDeadline, flights };
   }
+
   function resume({ flights, ...round }: ReturnType<typeof checkpoint>) {
     Object.assign(state, round);
-    for (const flight of flights) {
-      state.departed.set(flight.pilotId, {
-        ...flight,
-        authority: "",
-        connection: { id: "", send() {}, close() {} },
-      });
-    }
+    for (const flight of flights) state.departed.set(flight.pilotId, flight);
     state.scheduleKey = "restoring";
     syncPlaySchedule();
   }
@@ -688,7 +570,6 @@ export function createGame(
     onConnect,
     onMessage,
     onClose,
-    onError,
     step,
     tick,
     beginNewRound,

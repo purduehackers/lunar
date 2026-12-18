@@ -13,18 +13,11 @@ export const PLAYER_BYTE_SIZE = 30;
 //   uint16 fuel         (2)
 //   uint16 score        (2)
 
-export interface BinaryPlayerEntry {
+export type BinaryPlayerEntry = Omit<import("./simulation.js").Lander, "color" | "t" | "a"> & {
   slot: number;
   flags: number;
-  x: number;
-  y: number;
-  r: number;
-  vx: number;
-  vy: number;
-  vr: number;
-  fuel: number;
   score: number;
-}
+};
 
 // ─── Flags helpers ───────────────────────────────────────────
 
@@ -123,34 +116,4 @@ export function decodeCrash(buf: ArrayBuffer): { roundId: number; slot: number; 
     y: view.getFloat32(5),
     color: [view.getUint8(9), view.getUint8(10), view.getUint8(11)],
   };
-}
-
-// ─── Delta Detection ─────────────────────────────────────────
-
-export interface PlayerSnapshot {
-  x: number;
-  y: number;
-  r: number;
-  vx: number;
-  vy: number;
-  vr: number;
-  t: number;
-  a: number;
-  fuel: number;
-  score: number;
-}
-
-export function hasStateChanged(prev: PlayerSnapshot, curr: PlayerSnapshot): boolean {
-  return (
-    prev.x !== curr.x ||
-    prev.y !== curr.y ||
-    prev.r !== curr.r ||
-    prev.vx !== curr.vx ||
-    prev.vy !== curr.vy ||
-    prev.vr !== curr.vr ||
-    prev.t !== curr.t ||
-    prev.a !== curr.a ||
-    prev.fuel !== curr.fuel ||
-    prev.score !== curr.score
-  );
 }

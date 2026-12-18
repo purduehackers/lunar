@@ -158,5 +158,16 @@ assert.ok(spectator.drawn.includes('Remote Pilot LANDED!'), 'Spectators render t
 spectator.deliver(spectator.protocol.encodeWorldUpdate(9, [{ ...maliciousEcho, slot: 1 }]));
 spectator.tick();
 assert.equal(spectator.socket.sent.length, 0);
+// A delayed leave for the previous connection must not evict a reused slot.
+spectator.deliver({ type: 'player_join', id: 'new', slot: 1, name: 'New Pilot', pilotId: 'new', lander: c.init.self.lander });
+spectator.deliver({ type: 'player_leave', id: 'other' });
+spectator.deliver({ type: 'new_round', roundId: 11, seed: 12, revealMs: 0 });
+spectator.deliver({ type: 'stage', roundId: 11, stage: 0 });
+spectator.tick();
+assert.ok(spectator.drawn.includes('New Pilot'));
+assert.ok(!spectator.drawn.includes('Remote Pilot'));
+spectator.deliver({ type: 'player_leave', id: 'new' });
+spectator.tick();
+assert.ok(!spectator.drawn.includes('New Pilot'));
 spectator.stop();
 console.log('Browser-loop checks passed: controls without snapshots, ignored echoes, result retries/acks, pause/resume, stale rounds, reconnect gating, suspension, superseded tabs and spectator announcements.');

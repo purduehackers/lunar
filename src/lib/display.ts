@@ -1,6 +1,7 @@
 import { MAP_WIDTH, getTerrainHeightAt, type Lander, type MapLine } from "./simulation";
 
 export interface DisplayShip {
+  name: string;
   id: string;
   lander: Lander;
 }
