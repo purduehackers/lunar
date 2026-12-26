@@ -3,6 +3,9 @@ interface Props {
   display?: boolean;
 }
 const { display = false } = Astro.props;
+const title = display ? "Lunar Lander display | Purdue Hackers" : "Lunar Lander | A multiplayer game by Purdue Hackers";
+const description = "Fly a spacecraft and try to land it on procedurally generated terrain in this multiplayer browser game from Purdue Hackers.";
+const canonical = "https://lunar.purduehackers.com/";
 ---
 
 <html lang="en">
@@ -12,14 +15,20 @@ const { display = false } = Astro.props;
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>Lunar Lander</title>
-    <meta name="description" content="Multiplayer lunar lander. Land your spacecraft on procedurally generated terrain. Crash and leave your grave for others to see." />
+    <title>{title}</title>
+    {display ? <meta name="robots" content="noindex, nofollow" /> : (
+      <>
+        <link rel="canonical" href={canonical} />
+        <meta name="description" content={description} />
+        <meta property="og:title" content={title} />
+        <meta property="og:description" content={description} />
+        <meta property="og:url" content={canonical} />
+        <meta property="og:type" content="website" />
+      </>
+    )}
     <meta name="theme-color" content="#000000" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-    <meta property="og:title" content="Lunar Lander" />
-    <meta property="og:description" content="Multiplayer lunar lander. Land your spacecraft — or crash trying." />
-    <meta property="og:type" content="website" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <style>
